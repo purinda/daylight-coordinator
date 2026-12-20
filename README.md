@@ -55,7 +55,8 @@ Each entry requires exactly `token` (64 lowercase hex digits) and `account`
 (1 to 64 ASCII letters, digits, dots, hyphens or underscores). Startup rejects
 duplicate tokens, reuse of the admin secret, invalid records, more than
 4,096 devices or files over 1 MiB. Restart after editing the file. In memory,
-the directory stores token digests and local account and owner numbers.
+the directory stores token digests and local account and owner numbers. It
+also holds each [wake request](#wake-requests) for at most 30 seconds.
 
 Every request uses `Authorization: Bearer <device-token>`. The server derives
 the account from the token. No query, URL or body field can select an account.
@@ -83,6 +84,61 @@ Exceeding the directory capacity returns 429.
 A listing is a discovery hint. A matching account, name or UUID never grants
 remote access or authenticates the peer. Clients must check their existing
 local pairing and device permissions independently.
+
+### Wake requests
+
+A device can ask a host listed on its account to start a rendezvous. The
+directory holds the request in memory for the device that publishes the
+listing. It never interprets the payload, and queuing a request grants
+nothing. The host must verify each request against its own pairing records.
+
+| Method | Path | Behaviour |
+| --- | --- | --- |
+| POST | `/v1/hosts/{id}/requests` | Send `{"request":"<base64>"}` as JSON. Queues the payload and returns 202 with `{"id":"<request-id>","expires_in":30}`. |
+| GET | `/v1/hosts/{id}/requests?wait=25&cursor=<cursor>` | Publisher only. Returns `{"requests":[{"id":"<request-id>","request":"<base64>"}],"cursor":"<cursor>"}`. The cursor is optional. |
+| DELETE | `/v1/hosts/{id}/requests/{request-id}` | Withdraws the caller's own request. Every other withdrawal also returns 204. |
+
+**Sending.** Payloads are 1 to 512 bytes in padded standard base64. A
+request waits for 30 seconds or until its listing expires or is withdrawn,
+whichever comes first. A refresh keeps the listing's requests, but they never
+pass to a later lease, even for the same UUID. Retries are idempotent. Until
+a request expires, the same payload from the same device for the same
+listing returns the original id and its remaining seconds, rounded up. The
+request is not queued again, even after the host acknowledges it or the
+sender withdraws it. Hosts not listed on the caller's account return 404.
+
+**Collecting.** Only the device that publishes the listing can poll. Other
+devices on the account receive 403, and other accounts receive 404. A poll
+returns up to 16 unacknowledged requests, oldest first, with a cursor of 32
+lowercase hexadecimal digits. The batch repeats until a later poll passes
+its cursor back, which acknowledges the requests that batch carried. A poll
+without a cursor starts again from the oldest unacknowledged request. A
+cursor from an earlier lease or process acknowledges nothing.
+
+`wait` is required, from 0 to 25 whole seconds. If nothing is pending, the
+directory holds the poll until a request arrives or `wait` passes. It then
+returns the batch, which may be empty. Each listing has one waiting poll.
+A newer poll answers the older one with 409. Withdrawing the listing, or
+letting it expire, answers it with 404.
+
+**Withdrawing.** Withdrawal stops further delivery. A host that already
+collected the request keeps its copy. Unknown or expired requests, and other
+devices' requests, also return 204, so the answer reveals nothing about them.
+
+**Limits.** Each device can hold 8 requests per listing. Each listing can
+hold 32 requests and the process 8,192. Collected and withdrawn requests count
+until they expire. A device over its allowance receives 429 with
+`Retry-After` set to the seconds until its oldest request expires. The
+listing and process limits return 429 with `Retry-After: 30`, which reveals
+nothing about whose requests fill them. At most 256 polls wait at once
+across the process. A poll that would wait beyond that receives 429 with
+`Retry-After: 5`. Pending requests are still returned immediately.
+
+Invalid IDs, payloads, query fields and cursors return 400. Malformed JSON
+returns 400, unknown, missing or mistyped fields return 422, a missing JSON
+content type returns 415, and bodies over 1 KiB return 413. Responses
+contain only request IDs, payloads, cursors and lifetimes. They never
+identify the sender, the account or a credential. Request IDs are random.
 
 ## UDP rendezvous
 
@@ -139,14 +195,16 @@ Cookies prove address reachability only. An observer or a dishonest
 coordinator could disrupt matching or supply false hints. Device keys and
 local trust decisions must remain outside the coordinator.
 
-All leases and counters are in memory. The program logs its own listening
-addresses on startup. It does not log incoming addresses, tokens, claims,
-names or identifiers. The admin API reports aggregate registrations, active
-pairs, rejected packets, uptime and counts of matched attempts in 60 minute
-and 24 hour buckets, oldest first. Retries of a recently matched pair of
-session IDs do not increase that count. Direct session traffic bypasses the
-server, so the counters cannot confirm a successful connection, a live
-stream or its bandwidth. A restart clears the history.
+All leases, wake requests and counters are in memory. The program logs its
+own listening addresses on startup. It does not log incoming addresses,
+tokens, claims, names, identifiers or wake requests. The admin API reports
+aggregate registrations, active pairs, rejected packets, uptime and counts
+of matched attempts in 60 minute and 24 hour buckets, oldest first. Retries
+of a recently matched pair of session IDs do not increase that count. Direct
+session traffic bypasses the server, so the counters cannot confirm a
+successful connection, a live stream or its bandwidth. The admin API has no
+access to the device directory or its wake requests. A restart clears the
+history and any queued wake requests.
 
 ## Checks
 
@@ -167,4 +225,5 @@ DYLD_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRA
 
 Tests use synthetic claims, test credentials and ephemeral loopback listeners.
 They exercise the protocol, lease expiry, throttling, account isolation,
-owner-only access and shutdown. They do not test a public network or NAT.
+owner-only access, wake request delivery, acknowledgement and limits, long
+polls and shutdown. They do not test a public network or NAT.

@@ -442,8 +442,9 @@ fn wake_requests_refuse_malformed_input_and_unknown_credentials() {
         json!({"request": "AAAA", "sender": "c"}),
     ] {
         let status = request(discovery, "POST", &requests(), "c", &body.to_string()).0;
-        assert!(matches!(status, 400 | 422), "{body}");
+        assert_eq!(status, 422, "{body}");
     }
+    assert_eq!(request(discovery, "POST", &requests(), "c", "{").0, 400);
     let large = "x".repeat(1025);
     assert_eq!(request(discovery, "POST", &requests(), "c", &large).0, 413);
     let untyped = raw(

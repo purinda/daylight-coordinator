@@ -79,4 +79,4 @@ available again.
 
 The statistics API provides only aggregate counts, uptime and the server
 timestamp. Neither the dashboard nor its API returns addresses, device
-identifiers, certificates or individual connection records.
+identifiers, certificates, wake requests or individual connection records.

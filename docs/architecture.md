@@ -15,6 +15,7 @@ for a 4K stream off the coordinator.
 | Capability | Current status |
 | --- | --- |
 | Find a host on the same account | Configured Mac debug builds list hosts automatically using temporary device credentials. |
+| Ask a host to connect | The coordinator queues a client’s signed wake request for the host’s listing and delivers it only to that host. Cross-network tests with the app are pending. |
 | Connect two paired devices | Two endpoints on one Mac exchanged encrypted messages and video packets directly. Tests across different routers are still pending. |
 | Use the desktop over that connection | The app’s Connect button still starts the existing local network session. Direct video has been tested with a generated image. Live desktop control, audio, clipboard and files over this path are pending. |
 | Sign in to an account | Planned. The test directory reads device credentials from a file. |
@@ -22,9 +23,10 @@ for a 4K stream off the coordinator.
 ## How the Macs find each other
 
 The directory answers “Which of my Macs recently reported that it was
-hosting?” The address exchange, called *rendezvous*, answers “Where can
-these two paired Macs try to reach each other?” The two services work
-independently. Here’s how they fit into the proposed travel scenario.
+hosting?” It also passes on a request asking one of those Macs to meet.
+The address exchange, called *rendezvous*, answers “Where can these two
+paired Macs try to reach each other?” The two services work independently.
+Here’s how they fit into the proposed travel scenario.
 
 ```text
                      Coordinator
@@ -44,12 +46,19 @@ independently. Here’s how they fit into the proposed travel scenario.
    power, the listing expires 30 seconds after its last update. The MacBook
    sees that change on its next successful refresh. A listing alone grants
    no access.
-2. **Exchange addresses.** Each Mac asks the coordinator which IPv4 address
+2. **Ask the Studio to meet.** The MacBook signs a short wake request with
+   the key from your pairing and leaves it with the directory for the
+   Studio’s listing. While hosting, the Studio keeps one poll open to the
+   directory and receives the request as soon as it arrives. The Studio
+   checks the signature against its saved pairing and ignores anything
+   else. The directory doesn’t interpret the request. It drops the request
+   after 30 seconds, or sooner if the Studio stops hosting.
+3. **Exchange addresses.** Each Mac asks the coordinator which IPv4 address
    and UDP port it sees. Each signs its reported address, a timestamp, a
    random session ID and the fingerprint of a fresh connection certificate.
    The coordinator matches the two submissions and returns each Mac’s
    details to the other.
-3. **Check the other Mac.** Each Mac verifies its peer’s signature against
+4. **Check the other Mac.** Each Mac verifies its peer’s signature against
    the certificate saved during local pairing. Both send small UDP packets
    directly to each other to test reachability. They then open a QUIC
    connection using TLS 1.3. Each checks that the other presents the
@@ -106,6 +115,13 @@ and local network sessions work independently of the directory.
   publishing credential can edit a live listing. Another device on that
   account can reuse an expired ID, so the Macs always need their local
   pairing records to establish trust.
+- **Wake requests.** The directory holds each request for up to
+  30 seconds. It knows which device sent it, to which listing and when.
+  Daylight signs the request but doesn’t encrypt it. The coordinator never
+  parses it, but a compromised coordinator could read the pair identifier,
+  host ID and issue time inside. Only the publishing device can collect a
+  listing’s requests, and only the sender can withdraw one. The host
+  rejects forged, expired and replayed requests.
 - **Address exchange.** The Macs sign their address details. These travel
   in clear text over UDP. The coordinator and network observers can see
   addresses, ports, roles, timing and connection details. An identifier
@@ -125,14 +141,20 @@ response size. Rate limits and caps on registrations bound the work and
 memory spent on connection attempts. Address registrations expire within
 30 seconds unless renewed with fresh details.
 
+Wake requests expire after 30 seconds. Each device, each listing and the
+whole service has a cap on queued requests. Each listing keeps at most one
+poll open, and at most 256 polls wait across the service. A waiting poll
+never holds the directory’s lock, so other directory requests aren’t
+delayed while it waits.
+
 The optional owner dashboard shows current registrations, matched pairs,
 rejected packets, uptime and matched attempts over the last hour and day.
 A match means the coordinator received a host and a client registration
 for the same pair. The counts cannot tell the owner whether a connection
 succeeded, how long it lasted or its bitrate.
 The dashboard exposes aggregate counts only. It runs on a separate local port and requires the owner’s credentials. Signing in to Daylight will give users access to their own list of Macs only. Restarting the service clears
-the listings, registrations and history. The test credential file stays
-on disk.
+the listings, wake requests, registrations and history. The test credential
+file stays on disk.
 
 ## For operators
 
@@ -140,5 +162,6 @@ The default setup listens only on the local machine. The directory and
 owner dashboard are disabled by default and use separate credentials.
 
 - [Run locally and configure the test directory](../README.md#run-locally)
+- [Read the wake request contract and limits](../README.md#wake-requests)
 - [Read the UDP protocol and capacity limits](../README.md#udp-rendezvous)
 - [Set up the owner dashboard and interpret its counters](dashboard.md)
