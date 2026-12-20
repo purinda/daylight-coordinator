@@ -1,23 +1,31 @@
-//! Optional loopback API. A device credential authorizes presence only.
-//! The account and device numbers are local to this process.
+//! Optional loopback API. A device credential authorizes presence, and
+//! opaque wake requests between devices on the same account. Neither grants
+//! access to a host. The account and device numbers are local to this
+//! process.
+mod inbox;
+
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, RawQuery, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{delete, get, put},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use inbox::{Batch, Cursor, Inbox, Receipt, Wake};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::File,
+    hash::{BuildHasher, RandomState},
     io::{self, Read},
     path::Path as FilePath,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::{sync::oneshot, time};
 use uuid::Uuid;
 
 const MAX_FILE: usize = 1024 * 1024;
@@ -25,6 +33,14 @@ const MAX_DEVICES: usize = 4096;
 const MAX_HOSTS: usize = 2048;
 const PER_ACCOUNT: usize = 32;
 const LEASE: Duration = Duration::from_secs(30);
+/// Wake requests held across all listings, including settled ones kept
+/// until they expire so that retries get their original ids.
+const MAX_REQUESTS: usize = 8192;
+/// Polls held open at once across all listings. Each holds a connection,
+/// so this keeps room for ordinary directory requests.
+const MAX_WAITING: usize = 256;
+/// Suggested pause for a poll that found every waiting place taken.
+const WAITING_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +59,53 @@ struct Presence {
     name: String,
     owner: usize,
     expires: Instant,
+    /// Wake requests for this lease. They end with it, so they never reach
+    /// a later publisher of the same ID.
+    inbox: Inbox,
+}
+
+/// A refused request and, if trying again later can succeed, when.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    status: StatusCode,
+    retry_after: Option<Duration>,
+}
+
+impl Refusal {
+    fn busy(retry_after: Duration) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(retry_after),
+        }
+    }
+}
+
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Self {
+        Self {
+            status,
+            retry_after: None,
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let mut response = self.status.into_response();
+        if let Some(delay) = self.retry_after {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(inbox::whole_seconds(delay)),
+            );
+        }
+        response
+    }
+}
+
+/// What a poll found: a batch to return now, or a wait for news.
+enum Collected {
+    Batch(Batch),
+    Wait(oneshot::Receiver<Wake>),
 }
 
 #[derive(Serialize)]
@@ -59,11 +122,18 @@ struct List {
 #[derive(Default)]
 struct Directory {
     listings: HashMap<(usize, Uuid), Presence>,
+    /// Keys each lease's cursor epoch, so epochs are unpredictable and say
+    /// nothing about other accounts' activity.
+    epochs: RandomState,
+    leases: u64,
 }
 
 impl Directory {
     fn expire(&mut self, now: Instant) {
-        self.listings.retain(|_, presence| presence.expires > now);
+        self.listings.retain(|_, presence| {
+            presence.inbox.expire(now);
+            presence.expires > now
+        });
     }
 
     fn publish(
@@ -94,12 +164,14 @@ impl Directory {
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        self.leases += 1;
         self.listings.insert(
             key,
             Presence {
                 name,
                 owner: caller.owner,
                 expires: now + LEASE,
+                inbox: Inbox::new(self.epochs.hash_one(self.leases)),
             },
         );
         Ok(())
@@ -115,7 +187,8 @@ impl Directory {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        // Idempotent, including a delayed withdrawal after expiry.
+        // Idempotent, including a delayed withdrawal after expiry. The
+        // lease's requests go with it, and a waiting poll ends.
         self.listings.remove(&key);
         Ok(())
     }
@@ -133,6 +206,83 @@ impl Directory {
             .collect();
         hosts.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         List { hosts }
+    }
+
+    /// Queues `payload` for a listing on the caller's account. Until the
+    /// request expires, the same payload from the same device gets the
+    /// original receipt without being queued again, even after the host
+    /// collected it or the sender withdrew it.
+    fn submit(
+        &mut self,
+        caller: Device,
+        host: Uuid,
+        payload: Box<[u8]>,
+        id: Uuid,
+        now: Instant,
+    ) -> Result<Receipt, Refusal> {
+        self.expire(now);
+        let held: usize = self.listings.values().map(|l| l.inbox.held()).sum();
+        let listing = self
+            .listings
+            .get_mut(&(caller.account, host))
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if let Some(receipt) = listing.inbox.receipt(caller.owner, &payload, now) {
+            return Ok(receipt);
+        }
+        listing
+            .inbox
+            .admit(caller.owner, now)
+            .map_err(Refusal::busy)?;
+        if held >= MAX_REQUESTS {
+            // A fixed hint reveals nothing about other accounts' requests.
+            return Err(Refusal::busy(inbox::LIFETIME));
+        }
+        Ok(listing.inbox.push(id, caller.owner, payload, now))
+    }
+
+    /// Only the sending device can withdraw a request. Anything else
+    /// succeeds without effect, so the answer reveals nothing about other
+    /// devices' requests.
+    fn cancel(&mut self, caller: Device, host: Uuid, id: Uuid, now: Instant) {
+        self.expire(now);
+        if let Some(listing) = self.listings.get_mut(&(caller.account, host)) {
+            listing.inbox.withdraw(caller.owner, id);
+        }
+    }
+
+    /// One look at a listing's requests by its publisher. The cursor first
+    /// acknowledges the batch it came with. With `wait` and nothing pending,
+    /// the poll registers to hear of the next arrival instead.
+    fn collect(
+        &mut self,
+        caller: Device,
+        host: Uuid,
+        cursor: Option<Cursor>,
+        now: Instant,
+        wait: bool,
+    ) -> Result<Collected, Refusal> {
+        self.expire(now);
+        let key = (caller.account, host);
+        // A poll that replaces this listing's waiting one takes its place.
+        let waiting = self
+            .listings
+            .iter()
+            .filter(|(other, listing)| **other != key && listing.inbox.waiting())
+            .count();
+        let listing = self.listings.get_mut(&key).ok_or(StatusCode::NOT_FOUND)?;
+        if listing.owner != caller.owner {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        if let Some(cursor) = cursor {
+            listing.inbox.acknowledge(cursor);
+        }
+        if !wait || listing.inbox.pending() {
+            return Ok(Collected::Batch(listing.inbox.batch()));
+        }
+        if waiting >= MAX_WAITING {
+            return Err(Refusal::busy(WAITING_RETRY));
+        }
+        Ok(Collected::Wait(listing.inbox.wait()))
     }
 }
 
@@ -223,6 +373,8 @@ impl Discovery {
         Router::new()
             .route("/v1/hosts", get(list))
             .route("/v1/hosts/{id}", put(register).delete(remove))
+            .route("/v1/hosts/{id}/requests", get(collect).post(submit))
+            .route("/v1/hosts/{id}/requests/{request}", delete(cancel))
             .layer(DefaultBodyLimit::max(1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -250,12 +402,48 @@ async fn authenticate(
     response
 }
 
-fn host_id(value: &str) -> Result<Uuid, StatusCode> {
+/// A host or request ID: hyphenated, and never the reserved nil or max UUID.
+fn path_id(value: &str) -> Result<Uuid, StatusCode> {
     let id = Uuid::try_parse(value).map_err(|_| StatusCode::BAD_REQUEST)?;
     if value.len() != 36 || id.is_nil() || id.is_max() {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(id)
+}
+
+/// Requires `wait`, in whole seconds from 0 to 25 without signs or leading
+/// zeros, and allows one `cursor`. Anything else is refused, never ignored.
+fn poll_query(query: Option<&str>) -> Result<(Duration, Option<Cursor>), StatusCode> {
+    let (mut wait, mut cursor) = (None, None);
+    for field in query.unwrap_or_default().split('&') {
+        match field.split_once('=') {
+            Some(("wait", value)) if wait.is_none() => {
+                wait = Some(wait_seconds(value).ok_or(StatusCode::BAD_REQUEST)?);
+            }
+            Some(("cursor", value)) if cursor.is_none() => {
+                cursor = Some(Cursor::parse(value).ok_or(StatusCode::BAD_REQUEST)?);
+            }
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    Ok((wait.ok_or(StatusCode::BAD_REQUEST)?, cursor))
+}
+
+fn wait_seconds(value: &str) -> Option<Duration> {
+    let canonical = value == "0"
+        || ((1..=2).contains(&value.len())
+            && !value.starts_with('0')
+            && value.bytes().all(|b| b.is_ascii_digit()));
+    let wait = Duration::from_secs(value.parse().ok().filter(|_| canonical)?);
+    (wait <= inbox::LONGEST_WAIT).then_some(wait)
+}
+
+/// A random version 4 UUID, so ids reveal nothing about the sender or how
+/// many requests the directory has handled.
+fn random_id() -> Option<Uuid> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
 #[derive(Deserialize)]
@@ -289,7 +477,7 @@ async fn register(
     api.directory
         .lock()
         .unwrap()
-        .publish(caller, host_id(&id)?, name, Instant::now())?;
+        .publish(caller, path_id(&id)?, name, Instant::now())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -301,8 +489,85 @@ async fn remove(
     api.directory
         .lock()
         .unwrap()
-        .remove(caller, host_id(&id)?, Instant::now())?;
+        .remove(caller, path_id(&id)?, Instant::now())?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    request: String,
+}
+
+async fn submit(
+    State(api): State<Arc<Discovery>>,
+    Extension(caller): Extension<Device>,
+    Path(host): Path<String>,
+    body: Result<Json<Submission>, JsonRejection>,
+) -> Result<(StatusCode, Json<Receipt>), Refusal> {
+    let host = path_id(&host)?;
+    let encoded = body.map_err(|rejection| rejection.status())?.0.request;
+    // Canonical, padded standard base64 only.
+    let payload = STANDARD
+        .decode(encoded)
+        .ok()
+        .filter(|bytes| inbox::PAYLOAD.contains(&bytes.len()))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let id = random_id().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let receipt =
+        api.directory
+            .lock()
+            .unwrap()
+            .submit(caller, host, payload.into(), id, Instant::now())?;
+    Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+async fn cancel(
+    State(api): State<Arc<Discovery>>,
+    Extension(caller): Extension<Device>,
+    Path((host, id)): Path<(String, String)>,
+) -> Result<StatusCode, StatusCode> {
+    let (host, id) = (path_id(&host)?, path_id(&id)?);
+    api.directory
+        .lock()
+        .unwrap()
+        .cancel(caller, host, id, Instant::now());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Long polls until a request arrives or `wait` passes. The directory lock
+/// is never held while waiting, so a waiting poll never delays ordinary
+/// requests.
+async fn collect(
+    State(api): State<Arc<Discovery>>,
+    Extension(caller): Extension<Device>,
+    Path(host): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<Batch>, Refusal> {
+    let host = path_id(&host)?;
+    let (wait, mut cursor) = poll_query(query.as_deref())?;
+    let deadline = Instant::now() + wait;
+    loop {
+        let now = Instant::now();
+        let collected = api.directory.lock().unwrap().collect(
+            caller,
+            host,
+            cursor.take(),
+            now,
+            now < deadline,
+        )?;
+        let woken = match collected {
+            Collected::Batch(batch) => return Ok(Json(batch)),
+            Collected::Wait(woken) => woken,
+        };
+        tokio::select! {
+            // An arrival, or the listing ending, means look again.
+            wake = woken => if wake == Ok(Wake::Replaced) {
+                return Err(StatusCode::CONFLICT.into());
+            },
+            () = time::sleep_until(deadline.into()) => {}
+        }
+    }
 }
 
 #[cfg(test)]

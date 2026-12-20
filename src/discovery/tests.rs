@@ -99,3 +99,247 @@ fn host_limits_do_not_prevent_existing_devices_refreshing_or_removing() {
     directory.expire(now + LEASE);
     assert!(directory.listings.is_empty());
 }
+
+fn payload(byte: u8) -> Box<[u8]> {
+    vec![byte; 64].into()
+}
+
+fn batch(collected: Result<Collected, Refusal>) -> Batch {
+    match collected.unwrap() {
+        Collected::Batch(batch) => batch,
+        Collected::Wait(_) => panic!("expected a batch"),
+    }
+}
+
+fn waiter(collected: Result<Collected, Refusal>) -> oneshot::Receiver<Wake> {
+    match collected.unwrap() {
+        Collected::Wait(waiter) => waiter,
+        Collected::Batch(_) => panic!("expected a wait"),
+    }
+}
+
+fn delivered(batch: &Batch) -> Vec<&str> {
+    batch.requests.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[test]
+fn requests_stay_on_their_account_and_only_the_publisher_collects_them() {
+    let mut directory = Directory::default();
+    let now = Instant::now();
+    let host = Uuid::from_u128(1);
+    directory
+        .publish(OWNER, host, "Studio".into(), now)
+        .unwrap();
+    let id = Uuid::from_u128(10);
+    let missing = Err(Refusal::from(StatusCode::NOT_FOUND));
+    assert_eq!(directory.submit(OTHER, host, payload(1), id, now), missing);
+    let unlisted = Uuid::from_u128(2);
+    assert_eq!(
+        directory.submit(PEER, unlisted, payload(1), id, now),
+        missing
+    );
+    let receipt = directory.submit(PEER, host, payload(1), id, now).unwrap();
+    assert_eq!(receipt.id, id.to_string());
+    assert_eq!(receipt.expires_in, 30);
+
+    for (caller, listing, status) in [
+        (OTHER, host, StatusCode::NOT_FOUND),
+        (PEER, host, StatusCode::FORBIDDEN),
+        (OWNER, unlisted, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            directory.collect(caller, listing, None, now, true).err(),
+            Some(status.into())
+        );
+    }
+    let collected = batch(directory.collect(OWNER, host, None, now, true));
+    assert_eq!(delivered(&collected), [id.to_string()]);
+
+    // Neither another account nor the publisher can withdraw the sender's request.
+    directory.cancel(OTHER, host, id, now);
+    directory.cancel(OWNER, host, id, now);
+    assert_eq!(
+        batch(directory.collect(OWNER, host, None, now, true)),
+        collected
+    );
+    // Once the sender withdraws it, a poll has nothing to return and waits.
+    directory.cancel(PEER, host, id, now);
+    waiter(directory.collect(OWNER, host, None, now, true));
+}
+
+#[test]
+fn a_refresh_keeps_a_leases_requests_and_a_new_lease_starts_empty() {
+    let mut directory = Directory::default();
+    let now = Instant::now();
+    let host = Uuid::from_u128(1);
+    directory
+        .publish(OWNER, host, "Studio".into(), now)
+        .unwrap();
+    let first = Uuid::from_u128(10);
+    directory
+        .submit(PEER, host, payload(1), first, now)
+        .unwrap();
+    let later = now + Duration::from_secs(20);
+    directory
+        .publish(OWNER, host, "Studio Office".into(), later)
+        .unwrap();
+    let old = batch(directory.collect(OWNER, host, None, later, false));
+    assert_eq!(delivered(&old), [first.to_string()]);
+
+    // Stopping hosting drops queued requests and ends a waiting poll.
+    let mut poll = waiter(directory.collect(
+        OWNER,
+        host,
+        Some(Cursor::parse(&old.cursor).unwrap()),
+        later,
+        true,
+    ));
+    directory.remove(OWNER, host, later).unwrap();
+    assert!(matches!(
+        poll.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    directory
+        .publish(OWNER, host, "Studio".into(), later)
+        .unwrap();
+    assert!(
+        batch(directory.collect(OWNER, host, None, later, false))
+            .requests
+            .is_empty()
+    );
+
+    // The same payload in a new lease is a new request, and a cursor
+    // from the earlier lease acknowledges nothing here.
+    let second = Uuid::from_u128(11);
+    let receipt = directory
+        .submit(PEER, host, payload(1), second, later)
+        .unwrap();
+    assert_eq!(receipt.id, second.to_string());
+    let fresh = batch(directory.collect(
+        OWNER,
+        host,
+        Some(Cursor::parse(&old.cursor).unwrap()),
+        later,
+        true,
+    ));
+    assert_eq!(delivered(&fresh), [second.to_string()]);
+    assert_ne!(fresh.cursor[..16], old.cursor[..16]);
+
+    // Another device that takes over an expired ID sees none of it.
+    let expired = later + LEASE;
+    directory
+        .publish(PEER, host, "MacBook".into(), expired)
+        .unwrap();
+    assert!(
+        batch(directory.collect(PEER, host, None, expired, false))
+            .requests
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_waiting_poll_hears_of_arrivals_and_retries_skip_every_limit() {
+    let mut directory = Directory::default();
+    let now = Instant::now();
+    let host = Uuid::from_u128(1);
+    directory
+        .publish(OWNER, host, "Studio".into(), now)
+        .unwrap();
+    let mut poll = waiter(directory.collect(OWNER, host, None, now, true));
+    let first = Uuid::from_u128(100);
+    directory
+        .submit(PEER, host, payload(0), first, now)
+        .unwrap();
+    assert_eq!(poll.try_recv(), Ok(Wake::Arrived));
+    // Something pending is returned at once, without waiting.
+    assert_eq!(
+        batch(directory.collect(OWNER, host, None, now, true))
+            .requests
+            .len(),
+        1
+    );
+
+    for n in 1..8 {
+        directory
+            .submit(
+                PEER,
+                host,
+                payload(n),
+                Uuid::from_u128(100 + u128::from(n)),
+                now,
+            )
+            .unwrap();
+    }
+    let later = now + Duration::from_secs(5);
+    assert_eq!(
+        directory.submit(PEER, host, payload(9), Uuid::from_u128(200), later),
+        Err(Refusal::busy(Duration::from_secs(25)))
+    );
+    let retried = directory
+        .submit(PEER, host, payload(0), Uuid::from_u128(201), later)
+        .unwrap();
+    assert_eq!(retried.id, first.to_string());
+    assert_eq!(retried.expires_in, 25);
+}
+
+#[test]
+fn process_limits_bound_held_requests_and_waiting_polls() {
+    let mut directory = Directory::default();
+    let now = Instant::now();
+    let device = |n: usize| Device {
+        account: n / PER_ACCOUNT,
+        owner: n,
+    };
+    let host = |n: usize| Uuid::from_u128(n as u128 + 1);
+    for n in 0..=MAX_WAITING {
+        directory
+            .publish(device(n), host(n), "Mac".into(), now)
+            .unwrap();
+    }
+    let mut polls: Vec<_> = (0..MAX_WAITING)
+        .map(|n| waiter(directory.collect(device(n), host(n), None, now, true)))
+        .collect();
+    let last = MAX_WAITING;
+    assert_eq!(
+        directory
+            .collect(device(last), host(last), None, now, true)
+            .err(),
+        Some(Refusal::busy(WAITING_RETRY))
+    );
+    // Polls that do not wait need no place, and a newer poll for a listing
+    // takes its predecessor's place.
+    batch(directory.collect(device(last), host(last), None, now, false));
+    let replacement = waiter(directory.collect(device(0), host(0), None, now, true));
+    assert_eq!(polls[0].try_recv(), Ok(Wake::Replaced));
+    // A poll that ends frees its place.
+    drop(replacement);
+    let _waiting = waiter(directory.collect(device(last), host(last), None, now, true));
+
+    // Take every place for requests but one, all on another listing.
+    let crowded = directory
+        .listings
+        .get_mut(&(device(0).account, host(0)))
+        .unwrap();
+    for n in 1..MAX_REQUESTS as u128 {
+        crowded
+            .inbox
+            .push(Uuid::from_u128(10_000 + n), 0, payload(1), now);
+    }
+    let sender = Device {
+        account: device(last).account,
+        owner: 5000,
+    };
+    let request = |n: u128| Uuid::from_u128(50_000 + n);
+    let accepted = directory
+        .submit(sender, host(last), payload(1), request(1), now)
+        .unwrap();
+    // A fixed hint, whoever holds the places.
+    assert_eq!(
+        directory.submit(sender, host(last), payload(2), request(2), now),
+        Err(Refusal::busy(inbox::LIFETIME))
+    );
+    assert_eq!(
+        directory.submit(sender, host(last), payload(1), request(3), now),
+        Ok(accepted)
+    );
+}

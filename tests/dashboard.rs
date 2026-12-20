@@ -155,5 +155,8 @@ fn serves_the_embedded_dashboard_and_live_counters_without_demo_data() {
     assert_eq!(stats["matches_last_hour"].as_array().unwrap().len(), 60);
     assert_eq!(stats["matches_last_day"].as_array().unwrap().len(), 24);
     server.get("/v1/hosts", &headers, 404);
+    // Wake requests stay on the device directory's own listener.
+    let requests = "/v1/hosts/cf6dd78d-5022-4a67-87c6-1ec5a0614c5c/requests";
+    server.get(&format!("{requests}?wait=0"), &headers, 404);
     server.get("/samples.js", &headers, 404);
 }
