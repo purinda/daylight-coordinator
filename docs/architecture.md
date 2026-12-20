@@ -17,7 +17,7 @@ for a 4K stream off the coordinator.
 | Find a host on the same account | Configured Mac debug builds list hosts automatically using temporary device credentials. |
 | Ask a host to connect | The coordinator queues a client’s signed wake request for the host’s listing and delivers it only to that host. Cross-network tests with the app are pending. |
 | Connect two paired devices | Two endpoints on one Mac exchanged encrypted messages and video packets directly. Tests across different routers are still pending. |
-| Use the desktop over that connection | The app’s Connect button still starts the existing local network session. Direct video has been tested with a generated image. Live desktop control, audio, clipboard and files over this path are pending. |
+| Use the desktop over that connection | Configured Mac debug builds can offer **Try Over the Internet** after a local connection fails. Tests on one Mac cover the prompt, a direct desktop with generated video, input, audio and sharing. |
 | Sign in to an account | Planned. The test directory reads device credentials from a file. |
 
 ## How the Macs find each other
@@ -46,7 +46,10 @@ Here’s how they fit into the proposed travel scenario.
    power, the listing expires 30 seconds after its last update. The MacBook
    sees that change on its next successful refresh. A listing alone grants
    no access.
-2. **Ask the Studio to meet.** The MacBook signs a short wake request with
+2. **Ask the Studio to meet.** **Connect** tries your local network first.
+   If the paired Studio doesn’t respond and it’s online on your account,
+   Daylight asks whether to try over the internet. **Cancel** ends the
+   attempt. If you agree, the MacBook signs a short wake request with
    the key from your pairing and leaves it with the directory for the
    Studio’s listing. While hosting, the Studio keeps one poll open to the
    directory and receives the request as soon as it arrives. The Studio
@@ -73,6 +76,13 @@ account**. The first pairing happens with both Macs on the same local network.
 Even if two hosts use the same name, Daylight checks the identity it saved
 when you paired. Each host keeps its own permissions for control and sharing.
 
+**Allowed Local IP** limits local pairing and local connections. An internet
+connection uses the saved pairing and device permissions regardless of the
+MacBook’s public IP. You can reconnect after moving from Wi-Fi to a mobile
+hotspot without editing the host’s settings. To block a Mac on both routes,
+turn off its connection access in **Paired Devices**. A refusal on the local
+network never triggers an internet retry.
+
 If the directory is unavailable, Daylight removes the online indicators and
 offers **Retry**. The computers you saved on that Mac stay available for
 local connections. Stopping hosting or removing a device’s access also
@@ -88,11 +98,10 @@ packets on the same encrypted connection. Extra recovery packets let the
 receiver repair some losses. When a frame can no longer be reconstructed,
 the receiver can resume at a fresh, independently decodable frame.
 
-In a local test the Mac encoded three generated 4K frames with HEVC, sent
-them across the direct connection, recovered the exact encoded bytes and
-decoded each frame at 3840 × 2160. This checks the video path. It leaves
-sustained frame rate, internet latency and automatic bitrate adjustment
-to be measured separately.
+In a loopback test the Mac used the directory and the address exchange to
+start a direct session and decoded generated 1440p video at about 60 fps.
+The host can lower the bitrate as loss and delay rise. Measurements across
+real networks are still pending.
 
 ## Why connections can fail
 
