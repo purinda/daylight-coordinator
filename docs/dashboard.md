@@ -1,0 +1,82 @@
+# Owner dashboard
+
+The read-only dashboard is disabled by default. Set `DAYLIGHT_ADMIN_TOKEN`
+to a unique, randomly generated 32-byte secret encoded as 64 hexadecimal
+characters. Use a password manager or service secret store. Never reuse a
+device token, put the password in a URL or pass it as a command-line argument.
+An unset or empty variable leaves the admin port closed. A malformed value
+stops startup.
+
+## Start locally
+
+From the project directory, enter your generated secret at the hidden prompt
+in Bash or Zsh. The subshell keeps the environment change local to this run.
+
+```sh
+(
+  printf 'Owner password (64 hex characters) '
+  IFS= read -rs DAYLIGHT_ADMIN_TOKEN
+  printf '\n'
+  export DAYLIGHT_ADMIN_TOKEN
+  ./target/release/daylight-coordinator --admin 127.0.0.1:47991
+)
+```
+
+Build the binary first with `cargo build --release --locked`. The dashboard,
+scripts, styles and icon are embedded at compile time. Open
+[the local dashboard](http://127.0.0.1:47991/) and enter `owner` as the username
+and the exact token as the password. The browser handles HTTP Basic
+authentication. Use a private window on a trusted machine and close it when
+finished to avoid leaving cached credentials available to another user.
+
+To rotate access, replace the environment secret and restart the coordinator.
+The previous password stops working. Restarting clears the in-memory history
+and all current registrations.
+
+## View an AWS instance over SSH
+
+Keep the coordinator’s admin listener bound to `127.0.0.1`. Leave TCP port
+47991 closed in the security group. Keep this listener separate from any
+public discovery reverse proxy or load balancer. HTTP Basic requires an
+encrypted tunnel for remote access.
+
+On the owner’s Mac, replace the SSH destination with the instance’s SSH
+account and hostname. Verify its host key before connecting.
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:47991:127.0.0.1:47991 ec2-user@your-instance.example
+```
+
+Keep the SSH connection open while using the local URL. If TCP port 47991
+is already in use locally, change the first port in the forwarding rule and
+the local URL together. Close the tunnel with Control-C.
+
+## Verify access and read the counters
+
+From the Mac, check for `401 Unauthorized` and a Basic challenge, then request
+the JSON counters with the password prompt. Both checks use the local listener
+or SSH tunnel. No password appears in the command history.
+
+```sh
+curl --noproxy '*' --head http://127.0.0.1:47991/
+curl --noproxy '*' --fail --user owner http://127.0.0.1:47991/api/stats
+```
+
+The dashboard refreshes every five seconds while visible. If a request fails,
+the dashboard clears stale numbers. Choose **Retry** once the service is
+available again.
+
+- **Registrations** counts currently valid host and client entries seen in
+  the past 30 seconds. A device can have more than one registration.
+- **Matched pairs** counts pairs with both registrations active. The
+  coordinator cannot observe whether the devices established a direct stream.
+- **Rejected packets** and **Uptime** are totals since this process started.
+- **Matched connection attempts** counts new session matches. Repeated polls
+  for the same active match contribute once. The last hour shows 60 minute
+  buckets and the last 24 hours shows 24 hour buckets. Both include the
+  current partial bucket. Times use the browser’s local time zone.
+
+The statistics API provides only aggregate counts, uptime and the server
+timestamp. Neither the dashboard nor its API returns addresses, device
+identifiers, certificates or individual connection records.

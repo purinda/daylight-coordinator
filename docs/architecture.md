@@ -1,0 +1,144 @@
+# How Daylight finds and connects two Macs
+
+Imagine leaving your Mac Studio at home and taking your MacBook on a trip.
+You’ve already paired them on your home network. Once you leave, the
+MacBook needs a way to find the Studio’s current internet address. You
+also want to know that the Mac answering at that address is yours.
+
+Daylight’s coordinator helps the Macs find each other. **Each Mac checks
+the other’s identity using the pairing you made at home.** The aim is to
+send the desktop directly between your Macs, keeping the bandwidth needed
+for a 4K stream off the coordinator.
+
+## What works today
+
+| Capability | Current status |
+| --- | --- |
+| Find a host on the same account | Configured Mac debug builds list hosts automatically using temporary device credentials. |
+| Connect two paired devices | Two endpoints on one Mac exchanged encrypted messages and video packets directly. Tests across different routers are still pending. |
+| Use the desktop over that connection | The app’s Connect button still starts the existing local network session. Direct video has been tested with a generated image. Live desktop control, audio, clipboard and files over this path are pending. |
+| Sign in to an account | Planned. The test directory reads device credentials from a file. |
+
+## How the Macs find each other
+
+The directory answers “Which of my Macs recently reported that it was
+hosting?” The address exchange, called *rendezvous*, answers “Where can
+these two paired Macs try to reach each other?” The two services work
+independently. Here’s how they fit into the proposed travel scenario.
+
+```text
+                     Coordinator
+              Directory and addresses
+                 /               \
+         Host details           Host list
+         and address            and address
+               /                   \
+     Mac Studio  <----------------->  MacBook
+      at home    Encrypted channel    away
+```
+
+1. **Find the Studio.** In the debug integration, the Studio publishes its
+   name and device ID while hosting. The MacBook checks for hosts while
+   its list is active. Both refresh about every 10 seconds. When hosting
+   stops, the Studio asks the directory to remove it. If the Studio loses
+   power, the listing expires 30 seconds after its last update. The MacBook
+   sees that change on its next successful refresh. A listing alone grants
+   no access.
+2. **Exchange addresses.** Each Mac asks the coordinator which IPv4 address
+   and UDP port it sees. Each signs its reported address, a timestamp, a
+   random session ID and the fingerprint of a fresh connection certificate.
+   The coordinator matches the two submissions and returns each Mac’s
+   details to the other.
+3. **Check the other Mac.** Each Mac verifies its peer’s signature against
+   the certificate saved during local pairing. Both send small UDP packets
+   directly to each other to test reachability. They then open a QUIC
+   connection using TLS 1.3. Each checks that the other presents the
+   certificate identified in its signed message. Hosting permissions
+   remain on the Studio.
+
+## What “Online” means
+
+**Online** means a Mac has recently reported that it’s hosting. A saved Mac
+gets a status beside its existing name. A new one appears under **On your
+account**. The first pairing happens with both Macs on the same local network.
+Even if two hosts use the same name, Daylight checks the identity it saved
+when you paired. Each host keeps its own permissions for control and sharing.
+
+If the directory is unavailable, Daylight removes the online indicators and
+offers **Retry**. The computers you saved on that Mac stay available for
+local connections. Stopping hosting or removing a device’s access also
+closes its active direct link.
+
+## Why video and control use different delivery rules
+
+A missing control message may change the meaning of the next message. The
+direct connection carries these messages in order and retransmits lost data.
+A video frame has a short deadline. Waiting for every late packet can make
+the remote desktop feel sluggish. Daylight sends video in small independent
+packets on the same encrypted connection. Extra recovery packets let the
+receiver repair some losses. When a frame can no longer be reconstructed,
+the receiver can resume at a fresh, independently decodable frame.
+
+In a local test the Mac encoded three generated 4K frames with HEVC, sent
+them across the direct connection, recovered the exact encoded bytes and
+decoded each frame at 3840 × 2160. This checks the video path. It leaves
+sustained frame rate, internet latency and automatic bitrate adjustment
+to be measured separately.
+
+## Why connections can fail
+
+Home routers often translate outgoing addresses and ports. Sending packets
+from both ends can open a path back through each router, a technique called
+UDP hole punching. Some routers choose a different port for each destination.
+Some networks block UDP entirely. Either can prevent the Macs from connecting,
+even when the Studio appears in the directory.
+
+The current design supports IPv4 and has no relay fallback. That keeps
+the coordinator out of the session data path at the cost of reachability
+on restrictive networks. An outage can prevent a new match. Local pairing
+and local network sessions work independently of the directory.
+
+## What the coordinator can see
+
+- **Directory.** The service knows which test credentials share an account,
+  the host’s name and device ID, and when the host checks in. Devices on
+  that account receive just the names and IDs of current hosts. Only the
+  publishing credential can edit a live listing. Another device on that
+  account can reuse an expired ID, so the Macs always need their local
+  pairing records to establish trust.
+- **Address exchange.** The Macs sign their address details. These travel
+  in clear text over UDP. The coordinator and network observers can see
+  addresses, ports, roles, timing and connection details. An identifier
+  derived from the two pairing certificates links repeated attempts by
+  the same pair.
+- **Control channel.** The Macs retain the private keys. Assuming those
+  keys and the devices stay secure, a compromised coordinator could
+  misdirect probes or block a connection. It could neither impersonate
+  a paired Mac nor read the encrypted control or video packets.
+
+## How the service limits its work
+
+The Rust service issues a short-lived cookie before accepting an address.
+Returning it shows that packets can reach that address. The Macs handle
+identity verification. Fixed-size 408-byte requests and replies limit
+response size. Rate limits and caps on registrations bound the work and
+memory spent on connection attempts. Address registrations expire within
+30 seconds unless renewed with fresh details.
+
+The optional owner dashboard shows current registrations, matched pairs,
+rejected packets, uptime and matched attempts over the last hour and day.
+A match means the coordinator received a host and a client registration
+for the same pair. The counts cannot tell the owner whether a connection
+succeeded, how long it lasted or its bitrate.
+The dashboard exposes aggregate counts only. It runs on a separate local port and requires the owner’s credentials. Signing in to Daylight will give users access to their own list of Macs only. Restarting the service clears
+the listings, registrations and history. The test credential file stays
+on disk.
+
+## For operators
+
+The default setup listens only on the local machine. The directory and
+owner dashboard are disabled by default and use separate credentials.
+
+- [Run locally and configure the test directory](../README.md#run-locally)
+- [Read the UDP protocol and capacity limits](../README.md#udp-rendezvous)
+- [Set up the owner dashboard and interpret its counters](dashboard.md)

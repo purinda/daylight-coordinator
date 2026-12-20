@@ -1,0 +1,170 @@
+# Daylight coordinator
+
+[How Daylight finds and connects two Macs](docs/architecture.md) explains
+what the coordinator can see, how pairing protects access and what works today.
+
+An optional Rust rendezvous server for Daylight. It exchanges short-lived UDP
+addresses for two peers that already know each other. Once they connect, the
+peers communicate directly. The server has no desktop session keys, media
+relay, host authorisation endpoint or access to the devices’ pairing stores.
+
+## Run locally
+
+Use Rust and Cargo 1.85 or later. From this directory run
+
+```sh
+cargo run --locked -- --bind 127.0.0.1:47990
+```
+
+The default starts only the IPv4 UDP listener. Press Control-C to stop. On Unix
+the process also handles SIGTERM. Set any port to 0 to choose an available
+port. The first output line reports the bound addresses, for example
+`udp=127.0.0.1:47990 admin=disabled`. An enabled discovery service prints
+a second line such as `discovery=127.0.0.1:47992`.
+
+| Interface | Default address | Activation |
+| --- | --- | --- |
+| UDP rendezvous | `127.0.0.1:47990` | Always on. Override with `--bind IPv4:port`. |
+| [Owner dashboard](docs/dashboard.md) | `127.0.0.1:47991` | Set `DAYLIGHT_ADMIN_TOKEN` to an independent 64-digit hexadecimal secret. Override the address with `--admin IPv4:port`. |
+| Device directory | `127.0.0.1:47992` | Supply `--accounts PATH`. Override the address with `--discovery IPv4:port`. |
+
+The two HTTP listeners require loopback and use separate credentials. Keep
+them local. Never expose the dashboard through a public proxy. The device
+directory is for local integration tests pending authenticated account
+sign-in and an encrypted Internet transport.
+
+## Device directory
+
+Use a different random 32-byte token for each test device. Map multiple
+devices to the same case-sensitive account label to let them see the same
+hosts. Keep the JSON credentials file private, outside source control. This
+example creates a new file without overwriting an existing one.
+
+```sh
+python3 - <<'PY'
+import json, os, pathlib, secrets
+path = pathlib.Path.home() / ".daylight-test-accounts.json"
+with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+    json.dump([{"token": secrets.token_hex(32), "account": name}
+               for name in ("alice", "alice", "bob")], f)
+PY
+cargo run --locked -- --accounts "$HOME/.daylight-test-accounts.json"
+```
+
+Each entry requires exactly `token` (64 lowercase hex digits) and `account`
+(1 to 64 ASCII letters, digits, dots, hyphens or underscores). Startup rejects
+duplicate tokens, reuse of the admin secret, invalid records, more than
+4,096 devices or files over 1 MiB. Restart after editing the file. In memory,
+the directory stores token digests and local account and owner numbers.
+
+Every request uses `Authorization: Bearer <device-token>`. The server derives
+the account from the token. No query, URL or body field can select an account.
+
+| Method | Path | Behaviour |
+| --- | --- | --- |
+| GET | `/v1/hosts` | Returns only active hosts in the caller's account, in UUID order. |
+| PUT | `/v1/hosts/{id}` | Send `{"name":"Mac Studio"}` as JSON. Registers or refreshes the host for 30 seconds. Returns 204. |
+| DELETE | `/v1/hosts/{id}` | Withdraws the host. Already absent entries also return 204. |
+
+Example response
+
+```json
+{"hosts":[{"id":"cf6dd78d-5022-4a67-87c6-1ec5a0614c5c","name":"Mac Studio"}]}
+```
+
+The UUID uses its hyphenated representation. Names are trimmed, control-free
+UTF-8 strings up to 128 bytes. Request bodies are limited to 1 KiB. A token
+can refresh or withdraw only the entries it owns. Expired UUIDs become
+available again. Each account can have 32 active hosts, with a limit of
+2,048 across the process. Missing or unknown tokens receive 401. Attempts
+to change another owner's active entry within the same account receive 403.
+Exceeding the directory capacity returns 429.
+
+A listing is a discovery hint. A matching account, name or UUID never grants
+remote access or authenticates the peer. Clients must check their existing
+local pairing and device permissions independently.
+
+## UDP rendezvous
+
+1. A peer sends a probe from the UDP socket it will use for direct traffic.
+   The coordinator echoes the observed endpoint and a cookie to that socket.
+2. The peer signs its own advertised claim. A register packet carries the
+   cookie and claim. The coordinator checks the cookie, source address,
+   framing and freshness before retaining a lease.
+3. The server replies to the sender with **waiting** or the opposite role's
+   current claim for that pair. Both peers poll until they receive a match.
+   Use fresh transaction IDs. Refresh the probe and signed claim before
+   30 seconds if waiting longer.
+4. Peers validate the claim against their pinned identities, including the
+   peer role, pair identifier, timestamp, endpoint and transport certificate.
+   They must independently authenticate the direct connection. Stop polling
+   after the connection succeeds. If the network prevents a direct connection,
+   this service supplies no fallback relay.
+
+All packets are exactly 408 bytes in network byte order. Byte ranges below
+exclude the upper bound. All reserved and unused bytes are zero.
+
+| Range | Field |
+| --- | --- |
+| 0..4 | ASCII `DLR1` |
+| 4 | Probe 1, observed 2, register 3, matched 4, waiting 5 |
+| 5 | Requesting host 1 or client 2 |
+| 6..8 | Reserved |
+| 8..24 | Nonzero transaction ID |
+| 24..56 | Nonzero opaque pair ID |
+| 56..88 | Opaque cookie for observed and register only |
+| 88..408 | Observed uses the first six bytes for IPv4 and port. Register supplies the sender's claim. Matched supplies the opposite peer's claim. |
+
+Replies echo the requesting role, transaction and pair ID. Peer claims
+contain IPv4 and port (0..6), two reserved bytes, Unix seconds (8..16),
+a nonzero session ID (16..32), transport certificate SHA-256 (32..64) and
+the opaque 256-byte signature (64..320). Peers must check signatures.
+The coordinator has no trusted public-key directory.
+
+A cookie is valid for 30 seconds on the issuing process and binds the
+observed IP, port, pair ID and sender role with HMAC-SHA256. A signed
+claim must be within 30 seconds of the server clock. Registrations expire
+at the earlier of 30 seconds after the last poll or stale claim time.
+Malformed, stale, rate-limited or excess packets are silently dropped.
+The process caps registrations at 8,192 and recent attempts at 32,768.
+Rate limits allow 4,096 packets per second overall and 128 per second
+per source bucket, with a two-second burst. A keyed hash spreads sources
+across 4,096 fixed buckets. Sources sharing a bucket also share its budget.
+
+### Privacy and limits
+
+UDP discovery is visible to the network and the coordinator. Both can see
+endpoints, opaque identifiers, signed connection metadata and timing.
+Cookies prove address reachability only. An observer or a dishonest
+coordinator could disrupt matching or supply false hints. Device keys and
+local trust decisions must remain outside the coordinator.
+
+All leases and counters are in memory. The program logs its own listening
+addresses on startup. It does not log incoming addresses, tokens, claims,
+names or identifiers. The admin API reports aggregate registrations, active
+pairs, rejected packets, uptime and counts of matched attempts in 60 minute
+and 24 hour buckets, oldest first. Retries of a recently matched pair of
+session IDs do not increase that count. Direct session traffic bypasses the
+server, so the counters cannot confirm a successful connection, a live
+stream or its bandwidth. A restart clears the history.
+
+## Checks
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --release
+```
+
+On macOS, if rustup’s `rust-objcopy` cannot load `libLLVM.dylib` during a
+release build, include the active Rust sysroot in the library path for that
+command.
+
+```sh
+DYLD_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" cargo test --locked --release
+```
+
+Tests use synthetic claims, test credentials and ephemeral loopback listeners.
+They exercise the protocol, lease expiry, throttling, account isolation,
+owner-only access and shutdown. They do not test a public network or NAT.
