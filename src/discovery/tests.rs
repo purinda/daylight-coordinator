@@ -97,5 +97,5 @@ fn host_limits_do_not_prevent_existing_devices_refreshing_or_removing() {
         .unwrap();
     assert_eq!(directory.list(PEER, now).hosts.len(), PER_ACCOUNT);
     directory.expire(now + LEASE);
-    assert!(directory.0.is_empty());
+    assert!(directory.listings.is_empty());
 }

@@ -57,11 +57,13 @@ struct List {
 }
 
 #[derive(Default)]
-struct Directory(HashMap<(usize, Uuid), Presence>);
+struct Directory {
+    listings: HashMap<(usize, Uuid), Presence>,
+}
 
 impl Directory {
     fn expire(&mut self, now: Instant) {
-        self.0.retain(|_, presence| presence.expires > now);
+        self.listings.retain(|_, presence| presence.expires > now);
     }
 
     fn publish(
@@ -73,13 +75,18 @@ impl Directory {
     ) -> Result<(), StatusCode> {
         self.expire(now);
         let key = (caller.account, id);
-        if let Some(existing) = self.0.get(&key) {
+        if let Some(existing) = self.listings.get_mut(&key) {
             if existing.owner != caller.owner {
                 return Err(StatusCode::FORBIDDEN);
             }
-        } else if self.0.len() >= MAX_HOSTS
+            // A refresh renews the same lease rather than starting another.
+            existing.name = name;
+            existing.expires = now + LEASE;
+            return Ok(());
+        }
+        if self.listings.len() >= MAX_HOSTS
             || self
-                .0
+                .listings
                 .keys()
                 .filter(|(account, _)| *account == caller.account)
                 .count()
@@ -87,7 +94,7 @@ impl Directory {
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        self.0.insert(
+        self.listings.insert(
             key,
             Presence {
                 name,
@@ -102,21 +109,21 @@ impl Directory {
         self.expire(now);
         let key = (caller.account, id);
         if self
-            .0
+            .listings
             .get(&key)
             .is_some_and(|old| old.owner != caller.owner)
         {
             return Err(StatusCode::FORBIDDEN);
         }
         // Idempotent, including a delayed withdrawal after expiry.
-        self.0.remove(&key);
+        self.listings.remove(&key);
         Ok(())
     }
 
     fn list(&mut self, caller: Device, now: Instant) -> List {
         self.expire(now);
         let mut hosts: Vec<_> = self
-            .0
+            .listings
             .iter()
             .filter(|((account, _), _)| *account == caller.account)
             .map(|((_, id), row)| Host {
