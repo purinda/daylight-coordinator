@@ -278,9 +278,10 @@ fn serves_readiness_and_sign_in_without_the_dashboard() {
 fn the_iphone_routes_exist_only_with_its_app_id() {
     let begin = "/v1/auth/apple/native/start";
     let exchange = "/v1/auth/apple/native/exchange";
+    let delete = "/v1/auth/account/delete";
     let setup = configure(|_| {});
     let (_mac_only, api) = start(&setup.config);
-    for path in [begin, exchange] {
+    for path in [begin, exchange, delete] {
         let reply = request(api, "POST", path, JSON, "{}");
         assert_eq!(reply.status, 404, "{path}");
     }
@@ -304,6 +305,10 @@ fn the_iphone_routes_exist_only_with_its_app_id() {
     let refused = request(api, "POST", exchange, JSON, &body);
     assert_eq!(refused.status, 400);
     assert!(refused.body.is_empty());
+    // Only a signed-in device can delete its account.
+    let refused = request(api, "POST", delete, JSON, &body);
+    assert_eq!(refused.status, 401);
+    assert_eq!(refused.header("www-authenticate"), Some("bearer"));
 }
 
 #[cfg(unix)]

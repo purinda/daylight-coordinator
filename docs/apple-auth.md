@@ -51,7 +51,8 @@ straight to the app that asked for it. Apple identifies an account the same
 way to every app from one team, so an iPhone and a Mac signed in with the
 same Apple Account share a Daylight account.
 
-These routes exist only when the configuration has an `app_id`.
+These routes, and the one that deletes an account, exist only when the
+configuration has an `app_id`.
 
 ## Before enabling public sign-in
 
@@ -84,6 +85,7 @@ browser callback below redirects.
 | POST | `/v1/auth/apple/exchange` | Redeems a ticket for a session token. |
 | POST | `/v1/auth/apple/native/start` | Gives the iPhone app a nonce. Needs `app_id`. |
 | POST | `/v1/auth/apple/native/exchange` | Redeems the iPhone app's code for a session token. Needs `app_id`. |
+| POST | `/v1/auth/account/delete` | Deletes the caller's account for every device. Needs `app_id`. |
 | GET | `/v1/auth/session` | Reports the session's expiry. |
 | DELETE | `/v1/auth/session` | Signs out. |
 
@@ -181,9 +183,40 @@ An expired session stops authenticating at its expiry time. Its listings
 lapse within 30 seconds because it can no longer renew them, and wake
 requests it sent expire within 30 seconds.
 
+### Delete the account
+
+The person confirms with a new Sign in with Apple on their iPhone. Get a
+nonce and a code as for signing in, then send them to
+`POST /v1/auth/account/delete` as the same JSON, with
+`Authorization: Bearer <token>`. In order, the coordinator
+
+1. checks the session, then the sign-in, exactly as an exchange does,
+2. checks that both belong to the same account,
+3. revokes the sign-in's refresh token at Apple, which ends the person's
+   authorization of Daylight there, and
+4. deletes the account and every session on it. Each session's listings and
+   wake requests are withdrawn as they are on signing out.
+
+| Status | Meaning |
+| --- | --- |
+| 204 | Deleted. Every device on the account is signed out. |
+| 400 | The nonce or sign-in was refused, as for an exchange. Nothing changed. |
+| 401 | The session isn't valid, or the account is already gone. |
+| 403 | The person signed in with a different Apple Account. Nothing changed. |
+| 503 | Apple couldn't be asked to revoke the sign-in, or storage failed. The account remains, so try again with a new sign-in. |
+
+A deletion that has started finishes even if the client disconnects. After a
+lost or unclear answer, `GET /v1/auth/session` returns 401 if the account
+was deleted.
+
+Pairings and device permissions live on the devices and stay as they are.
+Apple's tokens from earlier sign-ins were never kept, so there is nothing
+else for the coordinator to revoke. Signing in again starts a new, empty
+account.
+
 ### Request errors
 
-For the sign-in and session endpoints, malformed values and malformed JSON
+For the sign-in, session and account endpoints, malformed values and malformed JSON
 return 400. Unknown, missing or mistyped JSON fields return 422, a missing
 JSON content type returns 415 and bodies over 1 KiB return 413. A storage
 failure, or a full service, returns 503. Unknown paths return 404 and
@@ -212,6 +245,7 @@ unsupported methods 405. The directory's own errors are described in the
 - Treat closing the sheet as a quiet cancellation, and any failure as one
   the person can retry from the start.
 - Keep, send and end the session as the Mac app does.
+- Allow a minute for deleting the account, which asks Apple twice.
 
 ## Configuration
 
@@ -275,14 +309,16 @@ The SQLite database holds
 
 It never holds Apple's subject identifier, an email address, a name, a
 session token, or any Apple access, refresh or identity token. The access
-and refresh tokens in Apple's token response are ignored. Unfinished
-sign-ins and tickets are held in memory only. A copy of the database cannot
+token in Apple's response is ignored. The refresh token is used only to
+revoke the sign-in that confirms an account's deletion, and is dropped from
+memory after the request. Unfinished sign-ins, nonces and tickets are held
+in memory only. A copy of the database cannot
 be used to sign in, because it holds only token digests.
 
 The account key is pseudonymous, not anonymous. Anyone holding both the
 database and an account's Apple subject identifier for this team can link
 them. Account rows are deleted with their last session, whether it ends by
-sign-out or by expiring.
+sign-out or by expiring, or when the person deletes the account.
 
 The database is created with mode 0600 and holds an exclusive lock while
 the process runs. A second coordinator on the same file fails to start, so

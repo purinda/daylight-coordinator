@@ -12,13 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 /// The identity token issuer and the client secret audience.
 pub const ISSUER: &str = "https://appleid.apple.com";
 const AUTHORIZE: &str = "https://appleid.apple.com/auth/authorize";
 const TOKEN: &str = "https://appleid.apple.com/auth/token";
 const KEYS: &str = "https://appleid.apple.com/auth/keys";
+const REVOKE: &str = "https://appleid.apple.com/auth/revoke";
 
 /// Largest token or key set response read from Apple.
 const MAX_BODY: usize = 64 * 1024;
@@ -43,10 +44,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Rejected;
 
-/// Where token and key requests go. Production always uses Apple's.
+/// Where requests go. Production always uses Apple's.
 pub struct Endpoints {
-    token: Url,
-    keys: Url,
+    pub token: Url,
+    pub keys: Url,
+    pub revoke: Url,
 }
 
 impl Endpoints {
@@ -54,12 +56,8 @@ impl Endpoints {
         Self {
             token: Url::parse(TOKEN).expect("fixed URL"),
             keys: Url::parse(KEYS).expect("fixed URL"),
+            revoke: Url::parse(REVOKE).expect("fixed URL"),
         }
-    }
-
-    #[cfg(test)]
-    pub fn local(token: Url, keys: Url) -> Self {
-        Self { token, keys }
     }
 }
 
@@ -132,11 +130,20 @@ struct ClientSecret<'a> {
     sub: &'a str,
 }
 
-/// Only the identity token is read. Apple's access and refresh tokens are
-/// discarded unread.
+/// Apple's access token is discarded unread.
 #[derive(Deserialize)]
 struct TokenResponse {
     id_token: String,
+    refresh_token: Option<String>,
+}
+
+/// A verified sign-in.
+pub struct SignIn {
+    /// Apple's identifier for the person, the same for every Daylight app.
+    pub subject: String,
+    /// Lets this sign-in be revoked, and nothing else here. It is dropped
+    /// with this value: never stored, returned or logged.
+    refresh_token: Option<String>,
 }
 
 /// The identity token claims checked here. The issuer, audience and
@@ -212,18 +219,47 @@ impl Apple {
         self.app.is_some()
     }
 
-    /// Redeems an authorization code from Apple's page and returns the
-    /// verified subject of the identity token Apple issues for it.
-    pub async fn verify(&self, code: &str, nonce: &str) -> Result<String, Rejected> {
+    /// Redeems an authorization code from Apple's page and verifies the
+    /// identity token Apple issues for it.
+    pub async fn verify(&self, code: &str, nonce: &str) -> Result<SignIn, Rejected> {
         self.sign_in(&self.web, code, nonce).await
     }
 
-    /// Does the same for a code from Apple's sheet in the iPhone app. The
-    /// subject is the same for every Daylight app, because Apple gives a
-    /// team one subject for each Apple Account.
-    pub async fn verify_app(&self, code: &str, nonce: &str) -> Result<String, Rejected> {
+    /// Does the same for a code from Apple's sheet in the iPhone app.
+    pub async fn verify_app(&self, code: &str, nonce: &str) -> Result<SignIn, Rejected> {
         let app = self.app.as_ref().ok_or(Rejected)?;
         self.sign_in(app, code, nonce).await
+    }
+
+    /// Ends the person's authorization of Daylight at Apple, given a sign-in
+    /// from the iPhone app. Apple also accepts one that already ended.
+    pub async fn revoke_app(&self, sign_in: &SignIn) -> Result<(), Rejected> {
+        let app = self.app.as_ref().ok_or(Rejected)?;
+        let token = sign_in.refresh_token.as_deref().ok_or(Rejected)?;
+        let _permit = self.permit().await?;
+        let secret = self.client_secret(app, unix_now())?;
+        let response = self
+            .client
+            .post(self.endpoints.revoke.clone())
+            .header(header::ACCEPT, "application/json")
+            .form(&[
+                ("client_id", app.client_id.as_str()),
+                ("client_secret", &secret),
+                ("token", token),
+                ("token_type_hint", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|_| Rejected)?;
+        read(response).await.map(drop)
+    }
+
+    /// A turn to ask Apple.
+    async fn permit(&self) -> Result<SemaphorePermit<'_>, Rejected> {
+        tokio::time::timeout(QUEUE, self.permits.acquire())
+            .await
+            .map_err(|_| Rejected)?
+            .map_err(|_| Rejected)
     }
 
     async fn sign_in(
@@ -231,13 +267,14 @@ impl Apple {
         registration: &Registration,
         code: &str,
         nonce: &str,
-    ) -> Result<String, Rejected> {
-        let _permit = tokio::time::timeout(QUEUE, self.permits.acquire())
-            .await
-            .map_err(|_| Rejected)?
-            .map_err(|_| Rejected)?;
-        let id_token = self.redeem(registration, code).await?;
-        self.identity(registration, &id_token, nonce).await
+    ) -> Result<SignIn, Rejected> {
+        let _permit = self.permit().await?;
+        let tokens = self.redeem(registration, code).await?;
+        let subject = self.identity(registration, &tokens.id_token, nonce).await?;
+        Ok(SignIn {
+            subject,
+            refresh_token: tokens.refresh_token,
+        })
     }
 
     fn client_secret(&self, registration: &Registration, now: u64) -> Result<String, Rejected> {
@@ -253,7 +290,11 @@ impl Apple {
         jsonwebtoken::encode(&header, &claims, &self.key).map_err(|_| Rejected)
     }
 
-    async fn redeem(&self, registration: &Registration, code: &str) -> Result<String, Rejected> {
+    async fn redeem(
+        &self,
+        registration: &Registration,
+        code: &str,
+    ) -> Result<TokenResponse, Rejected> {
         let secret = self.client_secret(registration, unix_now())?;
         let mut form = vec![
             ("client_id", registration.client_id.as_str()),
@@ -273,8 +314,7 @@ impl Apple {
             .await
             .map_err(|_| Rejected)?;
         let body = read(response).await?;
-        let token: TokenResponse = serde_json::from_slice(&body).map_err(|_| Rejected)?;
-        Ok(token.id_token)
+        serde_json::from_slice(&body).map_err(|_| Rejected)
     }
 
     async fn identity(
@@ -425,10 +465,10 @@ mod tests {
         let error = client.get("http://127.0.0.1:9/").send().await.unwrap_err();
         assert!(error.is_builder(), "{error}");
         assert_eq!(Url::parse(TOKEN).unwrap().scheme(), "https");
-        assert_eq!(
-            Url::parse(KEYS).unwrap().origin().ascii_serialization(),
-            ISSUER
-        );
+        for url in [KEYS, REVOKE] {
+            let origin = Url::parse(url).unwrap().origin();
+            assert_eq!(origin.ascii_serialization(), ISSUER);
+        }
     }
 
     #[test]

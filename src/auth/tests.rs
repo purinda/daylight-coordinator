@@ -118,12 +118,28 @@ struct Mock {
     key_requests: usize,
     /// Requests that followed a redirect. There must be none.
     redirected: usize,
+    /// The client ID and refresh token of each revocation Apple accepted.
+    revoked: Vec<(String, String)>,
+    /// How Apple answers a revocation.
+    revocation: StatusCode,
 }
 
 type Apple = Arc<Mutex<Mock>>;
 
-/// Apple's checks on the client: its secret, ID, grant type and the
-/// redirect URI used to start the sign-in, which only the browser's has.
+/// Apple's checks on a request to redeem a code: the client, grant type and
+/// the redirect URI used to start the sign-in, which only the browser's has.
+fn valid_redemption(mock: &Mock, form: &HashMap<String, String>) -> bool {
+    let field = |name: &str| form.get(name).map(String::as_str);
+    let redirect_uri = match field("client_id") {
+        Some(SERVICE) => Some(REDIRECT_URI),
+        _ => None,
+    };
+    valid_client(mock, form)
+        && field("grant_type") == Some("authorization_code")
+        && field("redirect_uri") == redirect_uri
+}
+
+/// Apple's checks on every request: the client's ID and its secret.
 fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
     let field = |name: &str| form.get(name).map(String::as_str);
     let Some(secret) = field("client_secret") else {
@@ -135,11 +151,6 @@ fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
     let mut validation = Validation::new(Algorithm::ES256);
     validation.set_issuer(&["TEAM000001"]);
     validation.set_audience(&[ISSUER]);
-    let redirect_uri = match field("client_id") {
-        Some(SERVICE) => Some(REDIRECT_URI),
-        Some(APP_ID) => None,
-        _ => return false,
-    };
     validation.sub = form.get("client_id").cloned();
     let signed = jsonwebtoken::decode::<Value>(
         secret,
@@ -150,8 +161,22 @@ fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
         && signed.is_ok_and(|token| {
             token.claims["exp"].as_u64().unwrap() - token.claims["iat"].as_u64().unwrap() <= 300
         })
-        && field("grant_type") == Some("authorization_code")
-        && field("redirect_uri") == redirect_uri
+        && [Some(SERVICE), Some(APP_ID)].contains(&field("client_id"))
+}
+
+async fn revoke_endpoint(
+    Shared(apple): Shared<Apple>,
+    Form(form): Form<HashMap<String, String>>,
+) -> StatusCode {
+    let mut mock = apple.lock().unwrap();
+    if !valid_client(&mock, &form) || form["token_type_hint"] != "refresh_token" {
+        return StatusCode::BAD_REQUEST;
+    }
+    if mock.revocation == StatusCode::OK {
+        let revoked = (form["client_id"].clone(), form["token"].clone());
+        mock.revoked.push(revoked);
+    }
+    mock.revocation
 }
 
 async fn token_endpoint(
@@ -161,7 +186,7 @@ async fn token_endpoint(
     let grant = {
         let mut mock = apple.lock().unwrap();
         mock.token_requests += 1;
-        if !valid_client(&mock, &form) {
+        if !valid_redemption(&mock, &form) {
             return (StatusCode::BAD_REQUEST, r#"{"error":"invalid_client"}"#).into_response();
         }
         // Codes are single use at Apple too.
@@ -177,7 +202,7 @@ async fn token_endpoint(
                 "access_token": "test-access",
                 "token_type": "Bearer",
                 "expires_in": 3600,
-                "refresh_token": "test-refresh",
+                "refresh_token": format!("refresh-{}", form["code"]),
                 "id_token": id_token,
             })
             .to_string(),
@@ -249,10 +274,12 @@ async fn open(scratch: &Scratch, apple: &Apple, address: SocketAddr) -> Arc<Auth
     settings.database = scratch.path("sessions.sqlite3");
     settings.app_id = Some(APP_ID.into());
     apple.lock().unwrap().client_key = public;
-    let endpoints = Endpoints::local(
-        Url::parse(&format!("http://{address}/auth/token")).unwrap(),
-        Url::parse(&format!("http://{address}/auth/keys")).unwrap(),
-    );
+    let endpoint = |name| Url::parse(&format!("http://{address}/auth/{name}")).unwrap();
+    let endpoints = Endpoints {
+        token: endpoint("token"),
+        keys: endpoint("keys"),
+        revoke: endpoint("revoke"),
+    };
     let client = apple::local_client(Duration::from_secs(1));
     let apple = apple::Apple::with(&settings, client, endpoints);
     Auth::with(settings, apple).await.unwrap()
@@ -281,11 +308,14 @@ impl Harness {
             token_requests: 0,
             key_requests: 0,
             redirected: 0,
+            revoked: Vec::new(),
+            revocation: StatusCode::OK,
         }));
         let apple_server = serve(
             Router::new()
                 .route("/auth/token", post(token_endpoint))
                 .route("/auth/keys", get(keys_endpoint))
+                .route("/auth/revoke", post(revoke_endpoint))
                 .route("/auth/elsewhere", axum::routing::any(redirected))
                 .with_state(mock.clone()),
         )
@@ -389,6 +419,24 @@ impl Harness {
         let code = random_hex().unwrap();
         self.issue(APP_ID, &code, app_token(&nonce, subject));
         (nonce, code)
+    }
+
+    async fn delete_account(&self, token: &str, nonce: &str, code: &str) -> reqwest::Response {
+        self.send(
+            Method::POST,
+            "/v1/auth/account/delete",
+            Some(token),
+            Some(json!({"nonce": nonce, "code": code})),
+        )
+        .await
+    }
+
+    /// Whether the session still authenticates.
+    async fn is_live(&self, token: &str) -> bool {
+        let reply = self
+            .send(Method::GET, "/v1/auth/session", Some(token), None)
+            .await;
+        reply.status() == 200
     }
 
     /// A complete sign-in on an iPhone, returning the session token.
@@ -748,6 +796,166 @@ async fn an_iphone_sign_in_apple_refuses_starts_no_session() {
 }
 
 #[tokio::test]
+async fn deleting_an_account_signs_out_its_devices_and_revokes_it_at_apple() {
+    let harness = Harness::new().await;
+    let (studio, _) = harness.sign_in(SUBJECT).await;
+    let (iphone, _) = harness.sign_in_on_iphone(SUBJECT).await;
+    let (stranger, _) = harness.sign_in(OTHER_SUBJECT).await;
+    assert_eq!(harness.publish(&studio).await, 204);
+    assert_eq!(harness.publish(&stranger).await, 204);
+    let requests = format!("/v1/hosts/{HOST}/requests");
+    let wait = format!("{requests}?wait=25");
+    let poll = harness.send(Method::GET, &wait, Some(&studio), None);
+    let deletion = async {
+        // Let the poll start waiting.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (nonce, code) = harness.sheet(SUBJECT).await;
+        let reply = harness.delete_account(&iphone, &nonce, &code).await;
+        (reply, code)
+    };
+    let (poll, (deleted, code)) = tokio::join!(poll, deletion);
+    assert_eq!(deleted.status(), 204);
+    assert_eq!(deleted.headers()[header::CACHE_CONTROL], "no-store");
+    // The Mac's listing went with its session, so its poll ended at once.
+    assert_eq!(poll.status(), 404);
+
+    for token in [&studio, &iphone] {
+        assert!(!harness.is_live(token).await);
+        assert_eq!(harness.publish(token).await, 401);
+    }
+    assert_eq!(
+        harness.apple.lock().unwrap().revoked,
+        [(APP_ID.to_owned(), format!("refresh-{code}"))]
+    );
+    // Nobody else is affected.
+    assert_eq!(harness.hosts(&stranger).await["hosts"][0]["id"], HOST);
+
+    // It's gone from the disk too, and signing in again starts afresh.
+    let harness = harness.restart().await;
+    assert!(!harness.is_live(&studio).await);
+    assert!(!harness.is_live(&iphone).await);
+    assert!(harness.is_live(&stranger).await);
+    let stored = fs::read(harness.scratch.path("sessions.sqlite3")).unwrap();
+    let key = harness.auth.account_key(SUBJECT);
+    assert!(!stored.windows(32).any(|bytes| bytes == key));
+    let kept = harness.auth.account_key(OTHER_SUBJECT);
+    assert!(stored.windows(32).any(|bytes| bytes == kept));
+    assert!(!String::from_utf8_lossy(&stored).contains("refresh-"));
+    let (again, _) = harness.sign_in_on_iphone(SUBJECT).await;
+    assert_eq!(harness.hosts(&again).await, json!({"hosts": []}));
+}
+
+#[tokio::test]
+async fn only_the_accounts_own_fresh_apple_sign_in_deletes_it() {
+    let harness = Harness::new().await;
+    let (iphone, _) = harness.sign_in_on_iphone(SUBJECT).await;
+    let (stranger, _) = harness.sign_in_on_iphone(OTHER_SUBJECT).await;
+
+    // The sheet may be signed in to a different Apple Account.
+    let (nonce, code) = harness.sheet(OTHER_SUBJECT).await;
+    let other = harness.delete_account(&iphone, &nonce, &code).await;
+    assert_eq!(other.status(), 403);
+    // A spent sign-in proves nothing now.
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    assert_eq!(harness.native_exchange(&nonce, &code).await.status(), 200);
+    let spent = harness.delete_account(&iphone, &nonce, &code).await;
+    assert_eq!(spent.status(), 400);
+    // Nor does one Apple refuses.
+    let nonce = harness.native_nonce().await;
+    let refused = harness
+        .delete_account(&iphone, &nonce, "never-issued")
+        .await;
+    assert_eq!(refused.status(), 400);
+
+    // Without a session, the sign-in isn't spent or shown to Apple.
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    let requests = harness.apple.lock().unwrap().token_requests;
+    let unknown = random_hex().unwrap();
+    let signed_out = harness.delete_account(&unknown, &nonce, &code).await;
+    assert_eq!(signed_out.status(), 401);
+    assert_eq!(signed_out.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(harness.apple.lock().unwrap().token_requests, requests);
+
+    // So far nothing was deleted or revoked. The same sign-in still works.
+    assert!(harness.is_live(&iphone).await);
+    assert!(harness.is_live(&stranger).await);
+    assert!(harness.apple.lock().unwrap().revoked.is_empty());
+    let deleted = harness.delete_account(&iphone, &nonce, &code).await;
+    assert_eq!(deleted.status(), 204);
+    assert!(!harness.is_live(&iphone).await);
+    assert!(harness.is_live(&stranger).await);
+}
+
+#[tokio::test]
+async fn an_account_apple_did_not_revoke_stays_so_the_person_can_try_again() {
+    let harness = Harness::new().await;
+    let (studio, _) = harness.sign_in(SUBJECT).await;
+    let (iphone, _) = harness.sign_in_on_iphone(SUBJECT).await;
+    assert_eq!(harness.publish(&studio).await, 204);
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        harness.apple.lock().unwrap().revocation = status;
+        let (nonce, code) = harness.sheet(SUBJECT).await;
+        let failed = harness.delete_account(&iphone, &nonce, &code).await;
+        assert_eq!(failed.status(), 503, "{status}");
+    }
+    harness.apple.lock().unwrap().revocation = StatusCode::OK;
+    // Apple always gives a refresh token. Without one, nothing can be revoked.
+    let nonce = harness.native_nonce().await;
+    let Grant::IdToken(token) = app_token(&nonce, SUBJECT) else {
+        unreachable!()
+    };
+    let body = json!({"id_token": token}).to_string();
+    harness.issue(APP_ID, "no-refresh", Grant::Body(body.leak()));
+    let failed = harness.delete_account(&iphone, &nonce, "no-refresh").await;
+    assert_eq!(failed.status(), 503);
+
+    assert!(harness.apple.lock().unwrap().revoked.is_empty());
+    assert!(harness.is_live(&studio).await);
+    assert_eq!(harness.hosts(&iphone).await["hosts"][0]["id"], HOST);
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    let deleted = harness.delete_account(&iphone, &nonce, &code).await;
+    assert_eq!(deleted.status(), 204);
+    assert!(!harness.is_live(&studio).await);
+}
+
+#[tokio::test]
+async fn a_deletion_finishes_after_the_http_client_disconnects() {
+    let harness = Harness::new().await;
+    let (studio, _) = harness.sign_in(SUBJECT).await;
+    let (iphone, _) = harness.sign_in_on_iphone(SUBJECT).await;
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {iphone}").parse().unwrap(),
+    );
+
+    // Drop the HTTP handler at its first suspension point, before Apple has
+    // been asked anything.
+    let body = Ok(Json(AppleProof { nonce, code }));
+    let mut request = Box::pin(delete_account(State(harness.auth.clone()), headers, body));
+    std::future::poll_fn(|cx| {
+        let _ = request.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(request);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while harness.is_live(&studio).await || harness.is_live(&iphone).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the account outlived the disconnection");
+    assert_eq!(harness.apple.lock().unwrap().revoked.len(), 1);
+}
+
+#[tokio::test]
 async fn states_and_tickets_work_once_and_only_with_the_matching_verifier() {
     let harness = Harness::new().await;
     let verifier = random_hex().unwrap();
@@ -1031,10 +1239,13 @@ async fn requests_are_validated_bounded_and_never_cached() {
     assert_eq!(dashboard.status(), 404);
 
     let valid = random_hex().unwrap();
+    // Only deleting the account needs one. The others ignore it.
+    let (session, _) = harness.sign_in(SUBJECT).await;
     for (path, field) in [
         ("/v1/auth/apple/start", "challenge"),
         ("/v1/auth/apple/exchange", "ticket"),
         ("/v1/auth/apple/native/exchange", "nonce"),
+        ("/v1/auth/account/delete", "nonce"),
     ] {
         let complete = |value: &str| match field {
             "challenge" => json!({"challenge": value}),
@@ -1044,14 +1255,16 @@ async fn requests_are_validated_bounded_and_never_cached() {
         let uppercase = valid.to_uppercase();
         for value in ["", "abc", &uppercase, &valid[1..], &format!("{valid}0")] {
             let reply = harness
-                .send(Method::POST, path, None, Some(complete(value)))
+                .send(Method::POST, path, Some(&session), Some(complete(value)))
                 .await;
             assert_eq!(reply.status(), 400, "{path} {value}");
         }
         let mut extra = complete(&valid);
         extra["account"] = json!("other");
         for (body, status) in [(json!({}), 422), (extra, 422), (json!({field: 5}), 422)] {
-            let reply = harness.send(Method::POST, path, None, Some(body)).await;
+            let reply = harness
+                .send(Method::POST, path, Some(&session), Some(body))
+                .await;
             assert_eq!(reply.status(), status, "{path}");
         }
         for (kind, body, status) in [
@@ -1062,6 +1275,7 @@ async fn requests_are_validated_bounded_and_never_cached() {
             let reply = harness
                 .http
                 .post(harness.url(path))
+                .bearer_auth(&session)
                 .header(header::CONTENT_TYPE, kind)
                 .body(body)
                 .send()

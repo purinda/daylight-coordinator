@@ -4,7 +4,7 @@
 //! email address, name or token.
 use super::unix_now;
 use crate::discovery::{Credentials, Device};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, TransactionBehavior, params};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
@@ -94,8 +94,11 @@ impl Credentials for Sessions {
 /// [`PER_ACCOUNT`].
 pub struct Login {
     pub session: Session,
-    pub ended: Vec<([u8; 32], usize)>,
+    pub ended: Ended,
 }
+
+/// Sessions that ended, by token digest and owner.
+pub type Ended = Vec<([u8; 32], usize)>;
 
 /// The session database. Each call runs on Tokio's blocking pool, one at a
 /// time. The process holds an exclusive lock on the file while it runs, so
@@ -111,6 +114,11 @@ fn failure(_: rusqlite::Error) -> io::Error {
 
 fn sql_time(seconds: u64) -> i64 {
     i64::try_from(seconds).unwrap_or(i64::MAX)
+}
+
+/// Rows are numbered from 1, so a number SQLite can't hold matches none.
+fn sql_id(id: usize) -> i64 {
+    i64::try_from(id).unwrap_or(0)
 }
 
 impl Store {
@@ -235,25 +243,15 @@ impl Store {
                 |row| row.get(0),
             )?;
             // Expired sessions, and the oldest beyond the allowance, make way.
-            let mut ended = Vec::new();
-            {
-                let mut statement = transaction.prepare(
-                    "DELETE FROM sessions WHERE account = ?1 AND (expires_at <= ?2 OR owner NOT IN (
-                         SELECT owner FROM sessions WHERE account = ?1 AND expires_at > ?2
-                         ORDER BY owner DESC LIMIT ?3))
-                     RETURNING token, owner",
-                )?;
-                let keep = i64::try_from(PER_ACCOUNT - 1).unwrap_or(i64::MAX);
-                let rows = statement.query_map(params![account, at, keep], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-                })?;
-                for row in rows {
-                    let (token, owner) = row?;
-                    if let (Ok(digest), Ok(owner)) = (token.try_into(), usize::try_from(owner)) {
-                        ended.push((digest, owner));
-                    }
-                }
-            }
+            let keep = i64::try_from(PER_ACCOUNT - 1).unwrap_or(i64::MAX);
+            let ended = end(
+                &transaction,
+                "DELETE FROM sessions WHERE account = ?1 AND (expires_at <= ?2 OR owner NOT IN (
+                     SELECT owner FROM sessions WHERE account = ?1 AND expires_at > ?2
+                     ORDER BY owner DESC LIMIT ?3))
+                 RETURNING token, owner",
+                params![account, at, keep],
+            )?;
             let expires_at = now.saturating_add(LIFETIME);
             transaction.execute(
                 "INSERT INTO sessions (account, token, created_at, expires_at)
@@ -299,10 +297,57 @@ impl Store {
         .await
     }
 
+    /// The pseudonymous key of the account with this number, if it exists.
+    pub async fn subject(&self, account: usize) -> io::Result<Option<[u8; 32]>> {
+        self.run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT subject FROM accounts WHERE id = ?1",
+                    [sql_id(account)],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .await
+    }
+
+    /// Deletes the account and every session on it, returning those.
+    pub async fn delete(&self, account: usize) -> io::Result<Ended> {
+        self.run(move |connection| {
+            let transaction = connection.transaction()?;
+            let ended = end(
+                &transaction,
+                "DELETE FROM sessions WHERE account = ?1 RETURNING token, owner",
+                params![sql_id(account)],
+            )?;
+            transaction.execute("DELETE FROM accounts WHERE id = ?1", [sql_id(account)])?;
+            transaction.commit()?;
+            Ok(ended)
+        })
+        .await
+    }
+
     /// Deletes expired sessions and accounts left without any.
     pub async fn purge(&self, now: u64) -> io::Result<()> {
         self.run(move |connection| purge(connection, now)).await
     }
+}
+
+/// Runs a statement that deletes sessions, returning each one's token
+/// digest and owner.
+fn end(connection: &Connection, sql: &str, params: impl Params) -> rusqlite::Result<Ended> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut ended = Vec::new();
+    for row in rows {
+        let (token, owner) = row?;
+        if let (Ok(digest), Ok(owner)) = (token.try_into(), usize::try_from(owner)) {
+            ended.push((digest, owner));
+        }
+    }
+    Ok(ended)
 }
 
 fn purge(connection: &mut Connection, now: u64) -> rusqlite::Result<()> {

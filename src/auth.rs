@@ -19,7 +19,7 @@ mod flow;
 mod store;
 
 use crate::discovery::{self, Discovery, valid_token};
-use apple::Apple;
+use apple::{Apple, SignIn};
 use axum::{
     Form, Json, Router,
     extract::{
@@ -41,7 +41,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use store::{Sessions, Store};
+use store::{Ended, Sessions, Store};
 use subtle::ConstantTimeEq;
 
 /// The app's callback. The browser sheet returns here with a ticket or an
@@ -160,7 +160,8 @@ impl Auth {
         if self.apple.serves_app() {
             json = json
                 .route("/v1/auth/apple/native/start", post(native_start))
-                .route("/v1/auth/apple/native/exchange", post(native_exchange));
+                .route("/v1/auth/apple/native/exchange", post(native_exchange))
+                .route("/v1/auth/account/delete", post(delete_account));
         }
         let json = json.route_layer(DefaultBodyLimit::max(MAX_JSON));
         let callback = Router::new()
@@ -229,7 +230,7 @@ impl Auth {
         let Some(code) = callback.code.filter(|code| valid_code(code)) else {
             return Outcome::Failed;
         };
-        let Ok(subject) = self.apple.verify(&code, &pending.nonce).await else {
+        let Ok(sign_in) = self.apple.verify(&code, &pending.nonce).await else {
             return Outcome::Failed;
         };
         let Some(ticket) = random_hex() else {
@@ -237,7 +238,7 @@ impl Auth {
         };
         let held = Ticket {
             challenge: pending.challenge,
-            subject: self.account_key(&subject),
+            subject: self.account_key(&sign_in.subject),
         };
         self.tickets
             .lock()
@@ -246,9 +247,9 @@ impl Auth {
         Outcome::Ticket(ticket)
     }
 
-    /// The account of a person who signed in with Apple's sheet in the
-    /// iPhone app. Any well-formed attempt spends the nonce.
-    async fn confirm(&self, proof: AppleProof) -> Result<[u8; 32], StatusCode> {
+    /// Checks a sign-in with Apple's sheet in the iPhone app. Any
+    /// well-formed attempt spends the nonce.
+    async fn confirm(&self, proof: AppleProof) -> Result<SignIn, StatusCode> {
         if !valid_token(&proof.nonce) || !valid_code(&proof.code) {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -257,12 +258,10 @@ impl Auth {
             .unwrap()
             .take(&discovery::digest(&proof.nonce), Instant::now())
             .ok_or(StatusCode::BAD_REQUEST)?;
-        let subject = self
-            .apple
+        self.apple
             .verify_app(&proof.code, &proof.nonce)
             .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        Ok(self.account_key(&subject))
+            .map_err(|_| StatusCode::BAD_REQUEST)
     }
 
     /// Starts a session for the account. Sessions beyond the account's
@@ -279,14 +278,43 @@ impl Auth {
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         self.sessions.insert(digest, login.session);
-        for (ended, owner) in login.ended {
-            self.sessions.remove(&ended);
-            self.discovery.revoke(owner);
-        }
+        self.end(login.ended);
         Ok(Issued {
             token,
             expires_at: login.session.expires_at,
         })
+    }
+
+    /// Stops ended sessions authenticating, then withdraws their listings
+    /// and requests.
+    fn end(&self, ended: Ended) {
+        for (digest, owner) in ended {
+            self.sessions.remove(&digest);
+            self.discovery.revoke(owner);
+        }
+    }
+
+    /// Deletes the account a session is on, once the person has signed in
+    /// again with the same Apple Account.
+    async fn delete(&self, account: usize, proof: AppleProof) -> Result<(), StatusCode> {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let sign_in = self.confirm(proof).await?;
+        let subject = self.store.subject(account).await.map_err(|_| unavailable)?;
+        // Another device may have just deleted it.
+        let subject = subject.ok_or(StatusCode::UNAUTHORIZED)?;
+        if subject != self.account_key(&sign_in.subject) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        // Apple first. If it can't be asked, nothing has changed and the
+        // person can try again, which needs the session.
+        self.apple
+            .revoke_app(&sign_in)
+            .await
+            .map_err(|_| unavailable)?;
+        let _writer = self.mutations.lock().await;
+        let ended = self.store.delete(account).await.map_err(|_| unavailable)?;
+        self.end(ended);
+        Ok(())
     }
 }
 
@@ -452,8 +480,36 @@ async fn native_exchange(
     body: Result<Json<AppleProof>, JsonRejection>,
 ) -> Result<Json<Issued>, StatusCode> {
     let proof = body.map_err(|rejection| rejection.status())?.0;
-    let subject = auth.confirm(proof).await?;
+    let sign_in = auth.confirm(proof).await?;
+    let subject = auth.account_key(&sign_in.subject);
     issue(auth, subject).await
+}
+
+/// Deletes the caller's account for every device: its sessions, their
+/// listings and requests, and Daylight's authorization at Apple.
+async fn delete_account(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    body: Result<Json<AppleProof>, JsonRejection>,
+) -> Response {
+    let Some(session) =
+        discovery::bearer(&headers).and_then(|digest| auth.sessions.get(&digest, unix_now()))
+    else {
+        return unauthorized();
+    };
+    let proof = match body {
+        Ok(Json(proof)) => proof,
+        Err(rejection) => return rejection.status().into_response(),
+    };
+    // Once Apple has revoked the sign-in, the account must go too, even if
+    // the client has gone away.
+    let deletion = tokio::spawn(async move { auth.delete(session.device.account, proof).await });
+    match deletion.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(StatusCode::UNAUTHORIZED)) => unauthorized(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 #[derive(Serialize)]

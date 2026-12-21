@@ -132,6 +132,39 @@ async fn owners_are_never_reused_and_an_account_keeps_its_newest_sessions() {
     assert_eq!(renewed.ended, [(token(150), lapsed.session.device.owner)]);
 }
 
+#[tokio::test]
+async fn deleting_an_account_removes_all_its_sessions_and_nothing_else() {
+    let scratch = Scratch::new();
+    let store = Store::open(&scratch.path("sessions.sqlite3")).unwrap();
+    let first = store.login(subject(1), token(1), NOW).await.unwrap();
+    let second = store.login(subject(1), token(2), NOW).await.unwrap();
+    let other = store.login(subject(2), token(3), NOW).await.unwrap();
+    let account = first.session.device.account;
+    assert_eq!(store.subject(account).await.unwrap(), Some(subject(1)));
+
+    let mut ended = store.delete(account).await.unwrap();
+    ended.sort_by_key(|(_, owner)| *owner);
+    assert_eq!(
+        ended,
+        [
+            (token(1), first.session.device.owner),
+            (token(2), second.session.device.owner)
+        ]
+    );
+    assert_eq!(store.subject(account).await.unwrap(), None);
+    assert_eq!(store.load(NOW).unwrap(), [(token(3), other.session)]);
+    assert_eq!(count(&store, "accounts"), 1);
+    // Again, or for an account that never was.
+    for account in [account, 0, usize::MAX] {
+        assert!(store.delete(account).await.unwrap().is_empty());
+        assert_eq!(store.subject(account).await.unwrap(), None);
+    }
+
+    // The same person starts again on a new account.
+    let again = store.login(subject(1), token(4), NOW).await.unwrap();
+    assert!(again.session.device.account > other.session.device.account);
+}
+
 #[test]
 fn a_second_process_cannot_share_the_database() {
     let scratch = Scratch::new();
