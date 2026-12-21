@@ -21,6 +21,8 @@ use std::{collections::HashMap, fs, net::SocketAddr, sync::OnceLock};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 const SERVICE: &str = "app.daylight.test.signin";
+/// The iPhone app's own client ID.
+const APP_ID: &str = "app.daylight.test.ios";
 const REDIRECT_URI: &str = "https://connect.example.com/v1/auth/apple/callback";
 const KID: &str = "test-key-1";
 const SUBJECT: &str = "000001.0123456789abcdef0123456789abcdef.0001";
@@ -88,6 +90,13 @@ fn header() -> Value {
     json!({"alg": "RS256", "kid": KID})
 }
 
+/// Apple's answer for a code from its sheet in the iPhone app.
+fn app_token(nonce: &str, subject: &str) -> Grant {
+    let mut claims = claims(nonce, subject);
+    claims["aud"] = json!(APP_ID);
+    Grant::IdToken(sign(apple_key(), &header(), &claims))
+}
+
 /// What Apple's token endpoint answers for one authorization code.
 enum Grant {
     IdToken(String),
@@ -101,7 +110,9 @@ enum Grant {
 struct Mock {
     /// The public half of the coordinator's throwaway client key.
     client_key: Vec<u8>,
-    grants: HashMap<String, Grant>,
+    /// By client ID and code. Apple refuses a code redeemed as any client
+    /// but the one it was issued to.
+    grants: HashMap<(String, String), Grant>,
     keys: Value,
     token_requests: usize,
     key_requests: usize,
@@ -112,7 +123,7 @@ struct Mock {
 type Apple = Arc<Mutex<Mock>>;
 
 /// Apple's checks on the client: its secret, ID, grant type and the
-/// redirect URI used to start the sign-in.
+/// redirect URI used to start the sign-in, which only the browser's has.
 fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
     let field = |name: &str| form.get(name).map(String::as_str);
     let Some(secret) = field("client_secret") else {
@@ -124,7 +135,12 @@ fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
     let mut validation = Validation::new(Algorithm::ES256);
     validation.set_issuer(&["TEAM000001"]);
     validation.set_audience(&[ISSUER]);
-    validation.sub = Some(SERVICE.into());
+    let redirect_uri = match field("client_id") {
+        Some(SERVICE) => Some(REDIRECT_URI),
+        Some(APP_ID) => None,
+        _ => return false,
+    };
+    validation.sub = form.get("client_id").cloned();
     let signed = jsonwebtoken::decode::<Value>(
         secret,
         &DecodingKey::from_ec_der(&mock.client_key),
@@ -134,9 +150,8 @@ fn valid_client(mock: &Mock, form: &HashMap<String, String>) -> bool {
         && signed.is_ok_and(|token| {
             token.claims["exp"].as_u64().unwrap() - token.claims["iat"].as_u64().unwrap() <= 300
         })
-        && field("client_id") == Some(SERVICE)
         && field("grant_type") == Some("authorization_code")
-        && field("redirect_uri") == Some(REDIRECT_URI)
+        && field("redirect_uri") == redirect_uri
 }
 
 async fn token_endpoint(
@@ -150,7 +165,8 @@ async fn token_endpoint(
             return (StatusCode::BAD_REQUEST, r#"{"error":"invalid_client"}"#).into_response();
         }
         // Codes are single use at Apple too.
-        form.get("code").and_then(|code| mock.grants.remove(code))
+        mock.grants
+            .remove(&(form["client_id"].clone(), form["code"].clone()))
     };
     let json = [(header::CONTENT_TYPE, "application/json")];
     match grant {
@@ -231,6 +247,7 @@ struct Harness {
 async fn open(scratch: &Scratch, apple: &Apple, address: SocketAddr) -> Arc<Auth> {
     let (mut settings, public) = config("https://connect.example.com");
     settings.database = scratch.path("sessions.sqlite3");
+    settings.app_id = Some(APP_ID.into());
     apple.lock().unwrap().client_key = public;
     let endpoints = Endpoints::local(
         Url::parse(&format!("http://{address}/auth/token")).unwrap(),
@@ -332,8 +349,59 @@ impl Harness {
         (field("state"), field("nonce"))
     }
 
+    /// Apple issues `code` to the Mac app's browser sheet.
     fn grant(&self, code: &str, grant: Grant) {
-        self.apple.lock().unwrap().grants.insert(code.into(), grant);
+        self.issue(SERVICE, code, grant);
+    }
+
+    fn issue(&self, client: &str, code: &str, grant: Grant) {
+        let key = (client.to_owned(), code.to_owned());
+        self.apple.lock().unwrap().grants.insert(key, grant);
+    }
+
+    /// The nonce for a sign-in with Apple's sheet in the iPhone app.
+    async fn native_nonce(&self) -> String {
+        let reply = self
+            .send(Method::POST, "/v1/auth/apple/native/start", None, None)
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let body = read(reply).await;
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        let nonce = body["nonce"].as_str().unwrap().to_owned();
+        assert!(valid_token(&nonce));
+        nonce
+    }
+
+    async fn native_exchange(&self, nonce: &str, code: &str) -> reqwest::Response {
+        self.send(
+            Method::POST,
+            "/v1/auth/apple/native/exchange",
+            None,
+            Some(json!({"nonce": nonce, "code": code})),
+        )
+        .await
+    }
+
+    /// The nonce and code from a completed sheet for `subject`.
+    async fn sheet(&self, subject: &str) -> (String, String) {
+        let nonce = self.native_nonce().await;
+        let code = random_hex().unwrap();
+        self.issue(APP_ID, &code, app_token(&nonce, subject));
+        (nonce, code)
+    }
+
+    /// A complete sign-in on an iPhone, returning the session token.
+    async fn sign_in_on_iphone(&self, subject: &str) -> (String, u64) {
+        let (nonce, code) = self.sheet(subject).await;
+        let reply = self.native_exchange(&nonce, &code).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let body = read(reply).await;
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        let token = body["token"].as_str().unwrap().to_owned();
+        assert!(valid_token(&token));
+        (token, body["expires_at"].as_u64().unwrap())
     }
 
     /// Apple's form post, returning where the browser is sent.
@@ -542,6 +610,141 @@ async fn a_new_session_beyond_the_allowance_ends_the_oldest_and_its_listing() {
     assert_eq!(reply.status(), 401);
     assert_eq!(harness.hosts(&latest).await, json!({"hosts": []}));
     assert_eq!(harness.publish(&latest).await, 204);
+}
+
+#[tokio::test]
+async fn an_iphone_signs_in_to_the_same_account_as_its_owners_macs() {
+    let harness = Harness::new().await;
+    let started = unix_now();
+    let (studio, _) = harness.sign_in(SUBJECT).await;
+    let (iphone, expires_at) = harness.sign_in_on_iphone(SUBJECT).await;
+    let (stranger, _) = harness.sign_in_on_iphone(OTHER_SUBJECT).await;
+    assert!((started + LIFETIME..=unix_now() + LIFETIME).contains(&expires_at));
+
+    assert_eq!(harness.publish(&studio).await, 204);
+    assert_eq!(
+        harness.hosts(&iphone).await,
+        json!({"hosts": [{"id": HOST, "name": "Mac Studio"}]})
+    );
+    assert_eq!(harness.hosts(&stranger).await, json!({"hosts": []}));
+
+    // It reports its expiry and signs out as a Mac's session does.
+    let reply = harness
+        .send(Method::GET, "/v1/auth/session", Some(&iphone), None)
+        .await;
+    assert_eq!(read(reply).await, json!({"expires_at": expires_at}));
+    let ended = harness
+        .send(Method::DELETE, "/v1/auth/session", Some(&iphone), None)
+        .await;
+    assert_eq!(ended.status(), 204);
+    let refused = harness
+        .send(Method::GET, "/v1/hosts", Some(&iphone), None)
+        .await;
+    assert_eq!(refused.status(), 401);
+    assert_eq!(harness.hosts(&studio).await["hosts"][0]["id"], HOST);
+}
+
+#[tokio::test]
+async fn an_iphones_nonce_works_once_and_only_with_its_own_sheet() {
+    let harness = Harness::new().await;
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    assert_eq!(harness.native_exchange(&nonce, &code).await.status(), 200);
+    // Replayed, even if Apple would take the code again.
+    harness.issue(APP_ID, &code, app_token(&nonce, SUBJECT));
+    assert_eq!(harness.native_exchange(&nonce, &code).await.status(), 400);
+
+    // Another sheet's code carries another nonce, and spends this one.
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    let (other, _) = harness.sheet(SUBJECT).await;
+    assert_eq!(harness.native_exchange(&other, &code).await.status(), 400);
+    harness.issue(APP_ID, &code, app_token(&other, SUBJECT));
+    assert_eq!(harness.native_exchange(&other, &code).await.status(), 400);
+    harness.issue(APP_ID, &code, app_token(&nonce, SUBJECT));
+    assert_eq!(harness.native_exchange(&nonce, &code).await.status(), 200);
+
+    // One this service never gave out, and one that lapsed, never reach Apple.
+    let requests = harness.apple.lock().unwrap().token_requests;
+    let unknown = random_hex().unwrap();
+    harness.issue(APP_ID, "code-1", app_token(&unknown, SUBJECT));
+    let refused = harness.native_exchange(&unknown, "code-1").await;
+    assert_eq!(refused.status(), 400);
+    let (nonce, code) = harness.sheet(SUBJECT).await;
+    let later = Instant::now() + STATE_LIFETIME;
+    harness.auth.nonces.lock().unwrap().expire(later);
+    assert_eq!(harness.native_exchange(&nonce, &code).await.status(), 400);
+    assert_eq!(harness.apple.lock().unwrap().token_requests, requests);
+}
+
+#[tokio::test]
+async fn the_browser_and_iphone_sign_ins_never_stand_in_for_each_other() {
+    let harness = Harness::new().await;
+    let browser_token =
+        |nonce: &str| Grant::IdToken(sign(apple_key(), &header(), &claims(nonce, SUBJECT)));
+    // The browser's nonce and code aren't the app's.
+    let (state, nonce) = harness.begin(&random_hex().unwrap()).await;
+    harness.grant("code-1", browser_token(&nonce));
+    let refused = harness.native_exchange(&nonce, "code-1").await;
+    assert_eq!(refused.status(), 400);
+    let native = harness.native_nonce().await;
+    let refused = harness.native_exchange(&native, "code-1").await;
+    assert_eq!(refused.status(), 400);
+    // Nor is an identity token issued to the browser, even for this nonce.
+    let native = harness.native_nonce().await;
+    harness.issue(APP_ID, "code-2", browser_token(&native));
+    let refused = harness.native_exchange(&native, "code-2").await;
+    assert_eq!(refused.status(), 400);
+    // Nor do the app's work in the browser.
+    harness.grant("code-3", app_token(&nonce, SUBJECT));
+    let location = harness
+        .callback(&[("state", &state), ("code", "code-3")])
+        .await;
+    assert_eq!(location, FAILED);
+    let native = harness.native_nonce().await;
+    let location = harness
+        .callback(&[("state", &native), ("code", "code-1")])
+        .await;
+    assert_eq!(location, FAILED);
+}
+
+#[tokio::test]
+async fn an_iphone_sign_in_apple_refuses_starts_no_session() {
+    let harness = Harness::new().await;
+    for (code, grant) in [
+        ("error", Grant::Status(500)),
+        ("redirect", Grant::Redirect),
+        ("oversized", Grant::Oversized),
+        ("slow", Grant::Slow),
+        ("no-token", Grant::Body(r#"{"access_token":"x"}"#)),
+    ] {
+        let nonce = harness.native_nonce().await;
+        harness.issue(APP_ID, code, grant);
+        let refused = harness.native_exchange(&nonce, code).await;
+        assert_eq!(refused.status(), 400, "{code}");
+        assert!(refused.bytes().await.unwrap().is_empty());
+    }
+    let nonce = harness.native_nonce().await;
+    let forged = sign(rogue_key(), &header(), &{
+        let mut claims = claims(&nonce, SUBJECT);
+        claims["aud"] = json!(APP_ID);
+        claims
+    });
+    harness.issue(APP_ID, "forged", Grant::IdToken(forged));
+    let refused = harness.native_exchange(&nonce, "forged").await;
+    assert_eq!(refused.status(), 400);
+    let unknown = harness
+        .native_exchange(&harness.native_nonce().await, "never-issued")
+        .await;
+    assert_eq!(unknown.status(), 400);
+    assert_eq!(harness.auth.sessions.len(), 0);
+    assert_eq!(harness.apple.lock().unwrap().redirected, 0);
+    // Codes no longer than Apple's can be are asked about. Others aren't.
+    let requests = harness.apple.lock().unwrap().token_requests;
+    for code in ["", "a b", "é", &"c".repeat(MAX_CODE + 1)] {
+        let nonce = harness.native_nonce().await;
+        let refused = harness.native_exchange(&nonce, code).await;
+        assert_eq!(refused.status(), 400, "{code}");
+    }
+    assert_eq!(harness.apple.lock().unwrap().token_requests, requests);
 }
 
 #[tokio::test]
@@ -831,9 +1034,11 @@ async fn requests_are_validated_bounded_and_never_cached() {
     for (path, field) in [
         ("/v1/auth/apple/start", "challenge"),
         ("/v1/auth/apple/exchange", "ticket"),
+        ("/v1/auth/apple/native/exchange", "nonce"),
     ] {
         let complete = |value: &str| match field {
             "challenge" => json!({"challenge": value}),
+            "nonce" => json!({"nonce": value, "code": "code"}),
             _ => json!({"ticket": value, "verifier": valid}),
         };
         let uppercase = valid.to_uppercase();

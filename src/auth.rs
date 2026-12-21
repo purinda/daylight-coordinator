@@ -7,6 +7,10 @@
 //! ticket and its verifier for a session token, which authorizes the
 //! directory as a test device credential does.
 //!
+//! The iPhone app uses Apple's own sheet, so no browser is involved. It asks
+//! for a one-use nonce, signs in with it and sends the authorization code
+//! straight here for the same kind of session token.
+//!
 //! Signing in only lets a Mac find the hosts on its own account. It never
 //! grants access to a host: pairing and device permissions decide that.
 mod apple;
@@ -43,7 +47,7 @@ use subtle::ConstantTimeEq;
 /// The app's callback. The browser sheet returns here with a ticket or an
 /// error, never with a credential.
 const APP: &str = "app.daylight.mac://auth/apple";
-/// How long a user has to finish signing in on Apple's page.
+/// How long a user has to finish signing in on Apple's page or sheet.
 const STATE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING: usize = 16_384;
 /// How long the app has to exchange a ticket.
@@ -80,6 +84,11 @@ fn random_hex() -> Option<String> {
     Some(hex(&bytes))
 }
 
+/// Whether this could be an authorization code from Apple.
+fn valid_code(code: &str) -> bool {
+    (1..=MAX_CODE).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// A sign-in waiting for Apple's callback.
 struct Pending {
     challenge: String,
@@ -97,6 +106,8 @@ pub struct Auth {
     team_id: String,
     pending: Mutex<Expiring<Pending>>,
     tickets: Mutex<Expiring<Ticket>>,
+    /// Nonces given to the iPhone app and not used yet.
+    nonces: Mutex<Expiring<()>>,
     store: Store,
     // Keep the order of cache changes identical to committed transactions.
     // Reads and long polls never wait for the database.
@@ -130,6 +141,7 @@ impl Auth {
             team_id: config.team_id,
             pending: Mutex::new(Expiring::new(STATE_LIFETIME, MAX_PENDING)),
             tickets: Mutex::new(Expiring::new(TICKET_LIFETIME, MAX_TICKETS)),
+            nonces: Mutex::new(Expiring::new(STATE_LIFETIME, MAX_PENDING)),
             store,
             mutations: tokio::sync::Mutex::new(()),
             sessions,
@@ -141,11 +153,16 @@ impl Auth {
     /// The listener behind the TLS proxy: readiness, sign-in, sessions and
     /// the directory. Every response is marked `no-store`.
     pub fn router(self: &Arc<Self>) -> Router {
-        let json = Router::new()
+        let mut json = Router::new()
             .route("/v1/auth/apple/start", post(start))
             .route("/v1/auth/apple/exchange", post(exchange))
-            .route("/v1/auth/session", get(session).delete(logout))
-            .route_layer(DefaultBodyLimit::max(MAX_JSON));
+            .route("/v1/auth/session", get(session).delete(logout));
+        if self.apple.serves_app() {
+            json = json
+                .route("/v1/auth/apple/native/start", post(native_start))
+                .route("/v1/auth/apple/native/exchange", post(native_exchange));
+        }
+        let json = json.route_layer(DefaultBodyLimit::max(MAX_JSON));
         let callback = Router::new()
             .route(config::CALLBACK, post(callback))
             .route_layer(DefaultBodyLimit::max(MAX_CALLBACK));
@@ -165,6 +182,7 @@ impl Auth {
         self.discovery.expire();
         self.pending.lock().unwrap().expire(now);
         self.tickets.lock().unwrap().expire(now);
+        self.nonces.lock().unwrap().expire(now);
         let mut purged = self.purged.lock().unwrap();
         if now.duration_since(*purged) >= PURGE_EVERY {
             *purged = now;
@@ -208,9 +226,7 @@ impl Auth {
                 Outcome::Failed
             };
         }
-        let Some(code) = callback.code.filter(|code| {
-            (1..=MAX_CODE).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_graphic())
-        }) else {
+        let Some(code) = callback.code.filter(|code| valid_code(code)) else {
             return Outcome::Failed;
         };
         let Ok(subject) = self.apple.verify(&code, &pending.nonce).await else {
@@ -228,6 +244,25 @@ impl Auth {
             .unwrap()
             .insert(discovery::digest(&ticket), held, Instant::now());
         Outcome::Ticket(ticket)
+    }
+
+    /// The account of a person who signed in with Apple's sheet in the
+    /// iPhone app. Any well-formed attempt spends the nonce.
+    async fn confirm(&self, proof: AppleProof) -> Result<[u8; 32], StatusCode> {
+        if !valid_token(&proof.nonce) || !valid_code(&proof.code) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        self.nonces
+            .lock()
+            .unwrap()
+            .take(&discovery::digest(&proof.nonce), Instant::now())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let subject = self
+            .apple
+            .verify_app(&proof.code, &proof.nonce)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        Ok(self.account_key(&subject))
     }
 
     /// Starts a session for the account. Sessions beyond the account's
@@ -373,14 +408,52 @@ async fn exchange(
     if !bool::from(challenge.as_bytes().ct_eq(ticket.challenge.as_bytes())) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    issue(auth, ticket.subject).await
+}
+
+/// Starts a session for the account and returns its token.
+async fn issue(auth: Arc<Auth>, subject: [u8; 32]) -> Result<Json<Issued>, StatusCode> {
     // SQLite work runs on the blocking pool and outlives the HTTP request.
-    // Finish applying any evictions even if the browser has gone away.
+    // Finish applying any evictions even if the client has gone away.
     tokio::spawn(async move {
         let _writer = auth.mutations.lock().await;
-        auth.login(ticket.subject).await.map(Json)
+        auth.login(subject).await.map(Json)
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+#[derive(Serialize)]
+struct Nonce {
+    nonce: String,
+}
+
+/// Begins a sign-in with Apple's sheet in the iPhone app. Apple repeats the
+/// nonce in the identity token, which ties the token to this sign-in.
+async fn native_start(State(auth): State<Arc<Auth>>) -> Result<Json<Nonce>, StatusCode> {
+    let nonce = random_hex().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    auth.nonces
+        .lock()
+        .unwrap()
+        .insert(discovery::digest(&nonce), (), Instant::now());
+    Ok(Json(Nonce { nonce }))
+}
+
+/// What Apple's sheet gave the iPhone app, and the nonce it was shown with.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppleProof {
+    nonce: String,
+    code: String,
+}
+
+async fn native_exchange(
+    State(auth): State<Arc<Auth>>,
+    body: Result<Json<AppleProof>, JsonRejection>,
+) -> Result<Json<Issued>, StatusCode> {
+    let proof = body.map_err(|rejection| rejection.status())?.0;
+    let subject = auth.confirm(proof).await?;
+    issue(auth, subject).await
 }
 
 #[derive(Serialize)]

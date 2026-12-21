@@ -1,6 +1,6 @@
 # Sign in with Apple
 
-Signing in lets a Mac find the other Macs on the same account over the
+Signing in lets a Mac or iPhone find the Macs on the same account over the
 internet. It is optional and covers discovery only. Pairing and each host's
 device permissions still decide who can connect, exactly as on a local
 network. A session never grants access to a host.
@@ -9,12 +9,13 @@ Apple is the only public sign-in provider. The coordinator asks Apple for no
 scopes, so it never receives a name or email address, and it offers no
 passwords. Downloadable macOS releases sign in through
 `ASWebAuthenticationSession`, because the native Sign in with Apple
-entitlement is not available to Developer ID apps.
+entitlement is not available to Developer ID apps. The iPhone app uses
+Apple's own sheet.
 
 The test account file (`--accounts`) is unchanged and remains for local
 integration tests only. The two options cannot be combined.
 
-## How sign-in works
+## How sign-in works on a Mac
 
 1. The app makes a random 32-byte **verifier**, written as 64 lowercase
    hexadecimal characters. Its **challenge** is the lowercase hexadecimal
@@ -34,6 +35,23 @@ integration tests only. The two options cannot be combined.
 
 The app sends the verifier only to the HTTPS exchange endpoint. The browser never sees it.
 Another app that intercepts the callback URL therefore cannot redeem it.
+
+## How sign-in works on an iPhone
+
+1. The app asks `POST /v1/auth/apple/native/start` for a one-use **nonce**.
+2. It shows Apple's sheet with that nonce, and Apple gives the app an
+   authorization code.
+3. The app sends the nonce and the code to
+   `POST /v1/auth/apple/native/exchange`. The coordinator redeems the code
+   at Apple's token endpoint, verifies the identity token as it does for a
+   Mac, and returns the same kind of session token.
+
+No browser, ticket or verifier is involved, because Apple hands the code
+straight to the app that asked for it. Apple identifies an account the same
+way to every app from one team, so an iPhone and a Mac signed in with the
+same Apple Account share a Daylight account.
+
+These routes exist only when the configuration has an `app_id`.
 
 ## Before enabling public sign-in
 
@@ -64,10 +82,12 @@ browser callback below redirects.
 | POST | `/v1/auth/apple/start` | Starts a sign-in. |
 | POST | `/v1/auth/apple/callback` | Receives Apple's form post. Browser only. |
 | POST | `/v1/auth/apple/exchange` | Redeems a ticket for a session token. |
+| POST | `/v1/auth/apple/native/start` | Gives the iPhone app a nonce. Needs `app_id`. |
+| POST | `/v1/auth/apple/native/exchange` | Redeems the iPhone app's code for a session token. Needs `app_id`. |
 | GET | `/v1/auth/session` | Reports the session's expiry. |
 | DELETE | `/v1/auth/session` | Signs out. |
 
-Tokens, tickets, verifiers and challenges are exactly 64 lowercase
+Tokens, tickets, verifiers, challenges and nonces are exactly 64 lowercase
 hexadecimal characters. Times are Unix seconds as JSON integers.
 
 ### Start
@@ -120,6 +140,26 @@ and verifier spends the ticket whatever the outcome, so a wrong verifier
 cannot be retried. An unknown, expired or spent ticket, or a verifier whose
 challenge does not match, returns 400.
 
+### iPhone sign-in
+
+`POST /v1/auth/apple/native/start` takes no body. The response is 200 with
+
+```json
+{"nonce":"<64 hex>"}
+```
+
+Give Apple's sheet that nonce exactly as it is, with no scopes. Then send
+`{"nonce":"<64 hex>","code":"<authorization code>"}` as JSON to
+`POST /v1/auth/apple/native/exchange`. The response is 200 with a session,
+exactly as for a ticket.
+
+An exchange with a well-formed nonce and code spends the nonce whatever the
+outcome, so start again from a new one. It returns 400 for an unknown,
+expired or spent nonce, for Apple refusing the code, for an identity token
+that fails any check, and for Apple being unreachable. The checks are those
+of the callback, with the App ID as the client ID and audience and no
+redirect URI. Apple accepts a code for five minutes.
+
 ### Session
 
 Send `Authorization: Bearer <token>`. `GET` returns 200 with
@@ -164,14 +204,24 @@ unsupported methods 405. The directory's own errors are described in the
 - Treat any 401 as signed out. Sign out with `DELETE /v1/auth/session` and
   delete the Keychain item even if the request fails.
 
+## For the iPhone app
+
+- Ask for a new nonce each time the sheet is shown, and keep it in memory
+  only.
+- Request no scopes. Send the code, never the identity token.
+- Treat closing the sheet as a quiet cancellation, and any failure as one
+  the person can retry from the start.
+- Keep, send and end the session as the Mac app does.
+
 ## Configuration
 
 Start the coordinator with `--apple-config /etc/daylight/apple/config.json`.
-The file is JSON with exactly these fields.
+The file is JSON with exactly these fields. Only `app_id` is optional.
 
 ```json
 {
   "service_id": "com.example.daylight.signin",
+  "app_id": "com.example.daylight.ios",
   "team_id": "ABCDE12345",
   "key_id": "FGHIJ67890",
   "private_key_path": "/etc/daylight/apple/AuthKey.p8",
@@ -183,6 +233,7 @@ The file is JSON with exactly these fields.
 | Field | Requirement |
 | --- | --- |
 | `service_id` | The Services ID, 1 to 128 ASCII letters, digits, dots or hyphens. It is Apple's client ID and the identity token audience. |
+| `app_id` | The iPhone app's App ID, its bundle identifier, in the same form and different from `service_id`. It is the client ID and audience for sign-ins on an iPhone. Leave it out to serve only the Mac app. |
 | `team_id`, `key_id` | 10 uppercase letters or digits each. |
 | `private_key_path` | Absolute path to the Sign in with Apple key, a PEM PKCS #8 P-256 `.p8` file of at most 8 KiB. |
 | `public_origin` | `https://host` or `https://host:port` in canonical form: a lowercase host, no default port, and no trailing slash, path, query or user name. |
@@ -191,7 +242,9 @@ The file is JSON with exactly these fields.
 In the Apple Developer account, enable Sign in with Apple for the Services
 ID with the public origin's domain and the return URL
 `<public_origin>/v1/auth/apple/callback`, and create a Sign in with Apple
-key for the same primary App ID.
+key for the same primary App ID. For the iPhone app, enable Sign in with
+Apple for its App ID and group it with that primary App ID, so the one key
+serves both.
 
 Startup fails before opening any listener if
 
@@ -242,9 +295,12 @@ open the live database with another SQLite client.
 The schema version is recorded in the database. A new database is created
 with version 1. A database with a version this build does not recognise
 stops startup rather than being changed, so roll back to the matching
-build. Nothing else depends on the database. If it is lost or corrupt, stop
-the coordinator, delete the database and its `-journal` file, and start it
-again. It creates an empty database, and every Mac must sign in again.
+build. A build from before `app_id` refuses a configuration that has it, so
+remove the field before rolling back to one.
+
+Nothing else depends on the database. If it is lost or corrupt, stop the
+coordinator, delete the database and its `-journal` file, and start it
+again. It creates an empty database, and every device must sign in again.
 Pairing, device permissions and local connections are unaffected.
 
 ## Limits and lifetimes
@@ -252,6 +308,7 @@ Pairing, device permissions and local connections are unaffected.
 | Item | Limit |
 | --- | --- |
 | Unfinished sign-ins | 10 minutes each, at most 16,384. The oldest is dropped when full. |
+| Unused iPhone nonces | 10 minutes each, at most 16,384. The oldest is dropped when full. |
 | Tickets | 60 seconds each, used once, at most 1,024. The oldest is dropped when full. |
 | Sessions | 30 days from sign-in. 64 per account: signing in beyond that ends the oldest session. 262,144 across the service, beyond which exchange returns 503. |
 | Sign-in request bodies | 1 KiB for JSON, 16 KiB for Apple's callback. Codes up to 512 characters. |

@@ -70,14 +70,26 @@ struct KeySet {
     attempted: Option<Instant>,
 }
 
+/// One of Daylight's identifiers at Apple. A code can be redeemed only as
+/// the identifier it was issued to, which is also the audience of the
+/// identity token.
+struct Registration {
+    client_id: String,
+    /// The return URL of a sign-in on Apple's page. Apple's sheet in the app
+    /// has none, and Apple asks for one only if the sign-in named it.
+    redirect_uri: Option<String>,
+}
+
 pub struct Apple {
     client: Client,
     endpoints: Endpoints,
-    service_id: String,
+    /// The Services ID, for the Mac app's browser sheet.
+    web: Registration,
+    /// The App ID, for Apple's own sheet in the iPhone app.
+    app: Option<Registration>,
     team_id: String,
     key_id: String,
     key: EncodingKey,
-    redirect_uri: String,
     keys: Mutex<KeySet>,
     permits: Semaphore,
 }
@@ -161,11 +173,17 @@ impl Apple {
         Self {
             client,
             endpoints,
-            service_id: config.service_id.clone(),
+            web: Registration {
+                client_id: config.service_id.clone(),
+                redirect_uri: Some(config.redirect_uri.clone()),
+            },
+            app: config.app_id.clone().map(|client_id| Registration {
+                client_id,
+                redirect_uri: None,
+            }),
             team_id: config.team_id.clone(),
             key_id: config.key_id.clone(),
             key: config.key.clone(),
-            redirect_uri: config.redirect_uri.clone(),
             keys: Mutex::new(KeySet::default()),
             permits: Semaphore::new(CONCURRENT),
         }
@@ -175,28 +193,54 @@ impl Apple {
     /// callback. No scopes are requested, so Apple shares no name or email.
     pub fn authorization_url(&self, state: &str, nonce: &str) -> String {
         let mut url = Url::parse(AUTHORIZE).expect("fixed URL");
-        url.query_pairs_mut()
-            .append_pair("client_id", &self.service_id)
-            .append_pair("redirect_uri", &self.redirect_uri)
+        let mut query = url.query_pairs_mut();
+        query.append_pair("client_id", &self.web.client_id);
+        if let Some(redirect_uri) = &self.web.redirect_uri {
+            query.append_pair("redirect_uri", redirect_uri);
+        }
+        query
             .append_pair("response_type", "code")
             .append_pair("response_mode", "form_post")
             .append_pair("state", state)
             .append_pair("nonce", nonce);
+        drop(query);
         url.into()
     }
 
-    /// Redeems an authorization code and returns the verified subject of
-    /// the identity token Apple issues for it.
+    /// Whether the iPhone app can sign in.
+    pub fn serves_app(&self) -> bool {
+        self.app.is_some()
+    }
+
+    /// Redeems an authorization code from Apple's page and returns the
+    /// verified subject of the identity token Apple issues for it.
     pub async fn verify(&self, code: &str, nonce: &str) -> Result<String, Rejected> {
+        self.sign_in(&self.web, code, nonce).await
+    }
+
+    /// Does the same for a code from Apple's sheet in the iPhone app. The
+    /// subject is the same for every Daylight app, because Apple gives a
+    /// team one subject for each Apple Account.
+    pub async fn verify_app(&self, code: &str, nonce: &str) -> Result<String, Rejected> {
+        let app = self.app.as_ref().ok_or(Rejected)?;
+        self.sign_in(app, code, nonce).await
+    }
+
+    async fn sign_in(
+        &self,
+        registration: &Registration,
+        code: &str,
+        nonce: &str,
+    ) -> Result<String, Rejected> {
         let _permit = tokio::time::timeout(QUEUE, self.permits.acquire())
             .await
             .map_err(|_| Rejected)?
             .map_err(|_| Rejected)?;
-        let id_token = self.redeem(code).await?;
-        self.identity(&id_token, nonce).await
+        let id_token = self.redeem(registration, code).await?;
+        self.identity(registration, &id_token, nonce).await
     }
 
-    fn client_secret(&self, now: u64) -> Result<String, Rejected> {
+    fn client_secret(&self, registration: &Registration, now: u64) -> Result<String, Rejected> {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.key_id.clone());
         let claims = ClientSecret {
@@ -204,24 +248,27 @@ impl Apple {
             iat: now,
             exp: now + SECRET_LIFETIME,
             aud: ISSUER,
-            sub: &self.service_id,
+            sub: &registration.client_id,
         };
         jsonwebtoken::encode(&header, &claims, &self.key).map_err(|_| Rejected)
     }
 
-    async fn redeem(&self, code: &str) -> Result<String, Rejected> {
-        let secret = self.client_secret(unix_now())?;
+    async fn redeem(&self, registration: &Registration, code: &str) -> Result<String, Rejected> {
+        let secret = self.client_secret(registration, unix_now())?;
+        let mut form = vec![
+            ("client_id", registration.client_id.as_str()),
+            ("client_secret", &secret),
+            ("code", code),
+            ("grant_type", "authorization_code"),
+        ];
+        if let Some(redirect_uri) = &registration.redirect_uri {
+            form.push(("redirect_uri", redirect_uri));
+        }
         let response = self
             .client
             .post(self.endpoints.token.clone())
             .header(header::ACCEPT, "application/json")
-            .form(&[
-                ("client_id", self.service_id.as_str()),
-                ("client_secret", &secret),
-                ("code", code),
-                ("grant_type", "authorization_code"),
-                ("redirect_uri", &self.redirect_uri),
-            ])
+            .form(&form)
             .send()
             .await
             .map_err(|_| Rejected)?;
@@ -230,7 +277,12 @@ impl Apple {
         Ok(token.id_token)
     }
 
-    async fn identity(&self, id_token: &str, nonce: &str) -> Result<String, Rejected> {
+    async fn identity(
+        &self,
+        registration: &Registration,
+        id_token: &str,
+        nonce: &str,
+    ) -> Result<String, Rejected> {
         if id_token.len() > MAX_ID_TOKEN {
             return Err(Rejected);
         }
@@ -242,7 +294,7 @@ impl Apple {
         let key = self.key(&kid).await?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[&self.service_id]);
+        validation.set_audience(&[&registration.client_id]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.leeway = LEEWAY;
         validation.validate_nbf = true;
@@ -384,7 +436,7 @@ mod tests {
         let (config, public) = config("https://connect.example.com");
         let apple = Apple::new(&config).unwrap();
         let now = unix_now();
-        let secret = apple.client_secret(now).unwrap();
+        let secret = apple.client_secret(&apple.web, now).unwrap();
         let header = jsonwebtoken::decode_header(&secret).unwrap();
         assert_eq!(header.alg, Algorithm::ES256);
         assert_eq!(header.kid.as_deref(), Some("KEY0000001"));

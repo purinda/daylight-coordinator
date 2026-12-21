@@ -230,7 +230,8 @@ kubectl apply -f deploy/kubernetes/base/namespace.yaml
 `public_origin` to `https://` plus the public hostname, with no path or
 trailing slash. Register the same domain and the return URL that the
 server defines under `/v1/auth/` with the Services ID in the Apple
-Developer portal.
+Developer portal. To let iPhones sign in, add the
+[`app_id`](apple-auth.md#configuration) of the iPhone app.
 
 ```sh
 kubectl -n daylight create secret generic daylight-apple \

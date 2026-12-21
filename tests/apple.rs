@@ -274,6 +274,38 @@ fn serves_readiness_and_sign_in_without_the_dashboard() {
     }
 }
 
+#[test]
+fn the_iphone_routes_exist_only_with_its_app_id() {
+    let begin = "/v1/auth/apple/native/start";
+    let exchange = "/v1/auth/apple/native/exchange";
+    let setup = configure(|_| {});
+    let (_mac_only, api) = start(&setup.config);
+    for path in [begin, exchange] {
+        let reply = request(api, "POST", path, JSON, "{}");
+        assert_eq!(reply.status, 404, "{path}");
+    }
+
+    let setup = configure(|c| c["app_id"] = json!("app.daylight.test.ios"));
+    let (_server, api) = start(&setup.config);
+    let first = request(api, "POST", begin, "", "");
+    assert_eq!(first.status, 200);
+    assert_eq!(first.header("cache-control"), Some("no-store"));
+    let nonce = |reply: &Reply| {
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        body["nonce"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(nonce(&first).len(), 64);
+    let second = request(api, "POST", begin, "", "");
+    assert_ne!(nonce(&first), nonce(&second));
+    assert_eq!(request(api, "GET", begin, "", "").status, 405);
+
+    // A nonce it never gave out is refused without asking Apple.
+    let body = json!({"nonce": "d".repeat(64), "code": "code"}).to_string();
+    let refused = request(api, "POST", exchange, JSON, &body);
+    assert_eq!(refused.status, 400);
+    assert!(refused.body.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn one_process_holds_the_database_and_a_restart_reopens_it() {
@@ -328,7 +360,7 @@ fn invalid_configuration_stops_startup_without_disclosing_it() {
         .unwrap();
     refused(&missing, &setup);
 
-    let changes: [fn(&mut Value); 9] = [
+    let changes: [fn(&mut Value); 11] = [
         |c| c["extra"] = json!(true),
         |c| drop(c.as_object_mut().unwrap().remove("key_id")),
         |c| c["public_origin"] = json!("http://connect.example.com"),
@@ -338,6 +370,8 @@ fn invalid_configuration_stops_startup_without_disclosing_it() {
         |c| c["private_key_path"] = json!("/nonexistent/AuthKey.p8"),
         |c| c["database_path"] = json!("/nonexistent/daylight/sessions.sqlite3"),
         |c| c["service_id"] = json!("app daylight"),
+        |c| c["app_id"] = json!("app daylight"),
+        |c| c["app_id"] = c["service_id"].clone(),
     ];
     for change in changes {
         let setup = configure(change);

@@ -19,6 +19,7 @@ pub const CALLBACK: &str = "/v1/auth/apple/callback";
 #[serde(deny_unknown_fields)]
 struct Fields {
     service_id: String,
+    app_id: Option<String>,
     team_id: String,
     key_id: String,
     private_key_path: PathBuf,
@@ -29,6 +30,9 @@ struct Fields {
 pub struct Config {
     /// The Services ID, Apple's client ID and the identity token audience.
     pub service_id: String,
+    /// The iPhone app's App ID, which is its own client ID and audience.
+    /// Without one, the routes for Apple's sheet in the app don't exist.
+    pub app_id: Option<String>,
     pub team_id: String,
     pub key_id: String,
     /// Signs the client secret. Never logged or returned.
@@ -64,6 +68,13 @@ impl Config {
                 "service_id must be 1 to 128 ASCII letters, digits, dots or hyphens",
             ));
         }
+        if let Some(app_id) = &fields.app_id {
+            if !identifier(app_id) || *app_id == fields.service_id {
+                return Err(invalid(
+                    "app_id must be 1 to 128 ASCII letters, digits, dots or hyphens, and not the service_id",
+                ));
+            }
+        }
         if !apple_id(&fields.team_id) || !apple_id(&fields.key_id) {
             return Err(invalid(
                 "team_id and key_id must each be 10 uppercase letters or digits",
@@ -81,6 +92,7 @@ impl Config {
             .ok_or_else(|| invalid("the Apple private key must be a PEM PKCS #8 P-256 key"))?;
         Ok(Self {
             service_id: fields.service_id,
+            app_id: fields.app_id,
             team_id: fields.team_id,
             key_id: fields.key_id,
             key,
@@ -104,7 +116,7 @@ fn read_small(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A reverse-DNS style Services ID.
+/// A reverse-DNS style Services ID or App ID.
 fn identifier(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
@@ -165,6 +177,7 @@ pub(super) mod tests {
     fn fields(origin: &str) -> Fields {
         Fields {
             service_id: "app.daylight.test.signin".into(),
+            app_id: None,
             team_id: "TEAM000001".into(),
             key_id: "KEY0000001".into(),
             private_key_path: "/etc/daylight/apple/AuthKey.p8".into(),
@@ -227,10 +240,15 @@ pub(super) mod tests {
     #[test]
     fn rejects_malformed_identifiers_paths_and_keys() {
         let (pem, _) = test_key();
-        let cases: [fn(&mut Fields); 9] = [
+        let cases: [fn(&mut Fields); 13] = [
             |f| f.service_id = String::new(),
             |f| f.service_id = "app daylight".into(),
             |f| f.service_id = "a".repeat(129),
+            |f| f.app_id = Some(String::new()),
+            |f| f.app_id = Some("app daylight".into()),
+            |f| f.app_id = Some("a".repeat(129)),
+            // Apple gives each identifier to one App ID or Services ID.
+            |f| f.app_id = Some(f.service_id.clone()),
             |f| f.team_id = "team000001".into(),
             |f| f.team_id = "TEAM00001".into(),
             |f| f.key_id = "KEY00000011".into(),
