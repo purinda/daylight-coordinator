@@ -1,0 +1,128 @@
+"""Run the shipped coordinator and TLS sidecar locally without an Apple account."""
+import http.client
+import json
+from pathlib import Path
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+DEPLOY = Path(__file__).resolve().parents[1] / "deploy/kubernetes"
+BASE = DEPLOY / "base"
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+
+
+@contextmanager
+def container(*args):
+    cid = run("docker", "run", "-d", "--read-only", "--cap-drop", "ALL",
+              "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,mode=1777",
+              *args).splitlines()[-1]
+    if not re.fullmatch("[a-f0-9]{64}", cid):
+        raise RuntimeError("Docker did not return a container ID")
+    try:
+        yield cid
+    finally:
+        run("docker", "rm", "-f", cid)
+
+
+def fixtures(root):
+    apple = root / "apple"
+    tls = root / "tls"
+    apple.mkdir()
+    tls.mkdir()
+    config = json.loads((DEPLOY / "examples/apple-config.example.json").read_text())
+    (apple / "config.json").write_text(json.dumps(config))
+    run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-out", apple / "AuthKey.p8")
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-keyout", tls / "tls.key", "-out", tls / "tls.crt")
+    # Container users can read the disposable fixtures through their
+    # individual mounts. The parent directory remains private on the Mac.
+    for folder in (apple, tls):
+        folder.chmod(0o755)
+        for path in folder.iterdir():
+            path.chmod(0o444)
+    return apple, tls, config
+
+
+def check(port, tls, config):
+    context = ssl.create_default_context(cafile=str(tls / "tls.crt"))
+
+    def request(path, expected, data=None, mime="application/json"):
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=3, context=context)
+        try:
+            conn.request("POST" if data else "GET", path, data, {"Content-Type": mime})
+            response = conn.getresponse()
+            body = response.read()
+            if response.status != expected:
+                raise AssertionError(f"{path} expected {expected}, got {response.status}")
+            if path.startswith("/v1/") and "no-store" not in response.getheader("Cache-Control", ""):
+                raise AssertionError("response may be cached")
+            return response, body
+        finally:
+            conn.close()
+
+    for attempt in range(50):
+        try:
+            request("/v1/health", 204)
+            break
+        except (OSError, http.client.HTTPException):
+            if attempt == 49:
+                raise
+            time.sleep(.1)
+    request("/", 404)
+    request("/admin", 404)
+    request("/v1/hosts", 401)
+    request("/v1/auth/session", 401)
+    challenge = secrets.token_hex(32)
+    _, data = request("/v1/auth/apple/start", 200, json.dumps({"challenge": challenge}))
+    apple = urlsplit(json.loads(data)["authorization_url"])
+    fields = parse_qs(apple.query)
+    callback = "/v1/auth/apple/callback"
+    if (apple.scheme, apple.netloc, apple.path) != ("https", "appleid.apple.com", "/auth/authorize"):
+        raise AssertionError("unexpected Apple destination")
+    if (fields["redirect_uri"] != [config["public_origin"] + callback]
+            or fields["client_id"] != [config["service_id"]]
+            or fields["response_mode"] != ["form_post"] or "scope" in fields):
+        raise AssertionError("unexpected Apple request")
+    state = fields["state"][0]
+    form = urlencode({"state": state, "error": "user_cancelled_authorize"})
+    for result in ("cancelled", "failed"):
+        response, _ = request(callback, 303, form, "application/x-www-form-urlencoded")
+        if response.getheader("Location") != "app.daylight.mac://auth/apple?error=" + result:
+            raise AssertionError("unexpected cancellation or replay response")
+    return challenge, state, fields["nonce"][0]
+
+
+def smoke(root, image):
+    proxy = re.search(r"image: (\S*nginx\S+)", (BASE / "deployment.yaml").read_text())[1]
+    apple, tls, config = fixtures(root)
+    with container("--publish", "127.0.0.1::8443",
+                   "--tmpfs", "/var/lib/daylight:uid=65532,gid=65532,mode=0700",
+                   "-v", f"{apple}:/etc/daylight/apple:ro", image,
+                   "--bind", "0.0.0.0:47990", "--discovery", "127.0.0.1:47992",
+                   "--apple-config", "/etc/daylight/apple/config.json") as coordinator:
+        port = int(run("docker", "port", coordinator, "8443/tcp").rsplit(":", 1)[1])
+        with container("--network", f"container:{coordinator}", "--user", "101:101",
+                       "-v", f"{BASE}/tls-proxy.conf:/etc/daylight/proxy/nginx.conf:ro",
+                       "-v", f"{tls}:/etc/daylight/tls:ro", "--entrypoint", "nginx", proxy,
+                       "-c", "/etc/daylight/proxy/nginx.conf", "-e", "stderr") as sidecar:
+            markers = check(port, tls, config)
+            logs = run("docker", "logs", coordinator) + run("docker", "logs", sidecar)
+            if any(value in logs for value in markers):
+                raise AssertionError("sign-in material in container logs")
+    print("Passed TLS, health, private dashboard, Apple start, cancellation, replay and log checks")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as path:
+        smoke(Path(path), sys.argv[1] if len(sys.argv) > 1 else "daylight-coordinator:dev")

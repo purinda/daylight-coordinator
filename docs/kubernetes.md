@@ -117,38 +117,15 @@ with any base image upgrades. Set `--build-arg CARGO_BUILD_JOBS=1` on a shared b
 
 ### Try the HTTPS path locally
 
-The directory listens only on loopback inside its container, so attach
-the proxy to the coordinator's network namespace. This example uses a
-throwaway self-signed certificate and a test Apple configuration. Put
-both outside the repository.
+Run the coordinator image and pinned proxy as two non-root containers
+sharing a network namespace. The script uses OpenSSL to make temporary
+test credentials, binds a random loopback port and verifies the TLS
+certificate. It checks readiness, dashboard isolation, authentication,
+Apple's return URL, cancellation, replay rejection and log redaction.
+It makes no requests to Apple. Run a real login separately before rollout.
 
 ```sh
-dir="$(mktemp -d)" && mkdir "$dir/tls"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-  -subj /CN=connect.test -addext subjectAltName=DNS:connect.test \
-  -keyout "$dir/tls/tls.key" -out "$dir/tls/tls.crt"
-chmod 0444 "$dir/tls/tls.key"   # test key only, readable by the proxy user
-
-# The database lives in a tmpfs, so each run starts empty.
-docker run -d --name daylight-test --read-only --tmpfs /tmp \
-  --mount type=tmpfs,destination=/var/lib/daylight,tmpfs-mode=1777 \
-  -v /path/to/test-apple:/etc/daylight/apple:ro \
-  -p 127.0.0.1:8443:8443 -p 127.0.0.1:47990:47990/udp \
-  daylight-coordinator:dev --bind 0.0.0.0:47990 --discovery 127.0.0.1:47992 \
-  --apple-config /etc/daylight/apple/config.json
-docker run -d --name daylight-test-proxy --network container:daylight-test \
-  --read-only --tmpfs /tmp --user 101:101 --cap-drop ALL \
-  -v "$PWD/deploy/kubernetes/base/tls-proxy.conf:/etc/daylight/proxy/nginx.conf:ro" \
-  -v "$dir/tls:/etc/daylight/tls:ro" \
-  docker.io/nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03 \
-  nginx -c /etc/daylight/proxy/nginx.conf -e stderr
-
-curl --cacert "$dir/tls/tls.crt" --resolve connect.test:8443:127.0.0.1 \
-  -sS -o /dev/null -w '%{http_code}\n' https://connect.test:8443/v1/health  # 204
-curl --cacert "$dir/tls/tls.crt" --resolve connect.test:8443:127.0.0.1 \
-  -sS -o /dev/null -w '%{http_code}\n' https://connect.test:8443/            # 404
-docker rm -f daylight-test-proxy daylight-test
-rm -r "$dir"
+python3 tests/https_smoke.py daylight-coordinator:dev
 ```
 
 ## Stable IPv4 addresses
