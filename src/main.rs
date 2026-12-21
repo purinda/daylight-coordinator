@@ -1,9 +1,11 @@
 //! Direct-only rendezvous for Daylight peers.
 mod admin;
+mod auth;
 mod discovery;
 mod rendezvous;
 mod wire;
 
+use auth::Auth;
 use discovery::Discovery;
 use rendezvous::Coordinator;
 use std::{
@@ -11,6 +13,7 @@ use std::{
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -42,12 +45,16 @@ struct Config {
     bind: SocketAddrV4,
     admin: SocketAddrV4,
     discovery: SocketAddrV4,
+    /// Test device credentials, for local integration tests.
     accounts: Option<PathBuf>,
+    /// Sign in with Apple, for the public service.
+    apple: Option<PathBuf>,
 }
 
 impl Config {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, &'static str> {
-        let (mut bind, mut admin, mut discovery, mut accounts) = (None, None, None, None);
+        let (mut bind, mut admin, mut discovery) = (None, None, None);
+        let (mut accounts, mut apple) = (None, None);
         while let Some(flag) = args.next() {
             let target = match flag.as_str() {
                 "--bind" if bind.is_none() => &mut bind,
@@ -55,6 +62,12 @@ impl Config {
                 "--discovery" if discovery.is_none() => &mut discovery,
                 "--accounts" if accounts.is_none() => {
                     accounts = Some(PathBuf::from(args.next().ok_or("missing accounts path")?));
+                    continue;
+                }
+                "--apple-config" if apple.is_none() => {
+                    apple = Some(PathBuf::from(
+                        args.next().ok_or("missing Apple configuration path")?,
+                    ));
                     continue;
                 }
                 "--help" | "-h" => return Ok(None),
@@ -67,17 +80,54 @@ impl Config {
                     .map_err(|_| "expected IPv4:port")?,
             );
         }
+        if accounts.is_some() && apple.is_some() {
+            return Err("--accounts and --apple-config cannot be combined");
+        }
         let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         let config = Self {
             bind: bind.unwrap_or_else(|| local(47990)),
             admin: admin.unwrap_or_else(|| local(47991)),
             discovery: discovery.unwrap_or_else(|| local(47992)),
             accounts,
+            apple,
         };
         if !config.admin.ip().is_loopback() || !config.discovery.ip().is_loopback() {
             return Err("admin and discovery require loopback IPv4 addresses");
         }
         Ok(Some(config))
+    }
+}
+
+/// The discovery listener's service, if one is configured.
+enum Directory {
+    Accounts(Arc<Discovery>),
+    Apple(Arc<Auth>),
+}
+
+impl Directory {
+    async fn open(config: &Config, admin: Option<&str>) -> io::Result<Option<Self>> {
+        if let Some(path) = &config.apple {
+            let settings = auth::config::Config::load(path)?;
+            return Ok(Some(Self::Apple(Auth::open(settings).await?)));
+        }
+        let Some(path) = &config.accounts else {
+            return Ok(None);
+        };
+        Ok(Some(Self::Accounts(Discovery::load(path, admin)?)))
+    }
+
+    fn router(&self) -> axum::Router {
+        match self {
+            Self::Accounts(api) => api.router(),
+            Self::Apple(auth) => auth.router(),
+        }
+    }
+
+    fn tick(&self) {
+        match self {
+            Self::Accounts(api) => api.expire(),
+            Self::Apple(auth) => auth.tick(),
+        }
     }
 }
 
@@ -117,16 +167,12 @@ async fn main() -> io::Result<()> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
     else {
         println!(
-            "daylight-coordinator [--bind 127.0.0.1:47990] [--admin 127.0.0.1:47991] [--accounts PATH] [--discovery 127.0.0.1:47992]"
+            "daylight-coordinator [--bind 127.0.0.1:47990] [--admin 127.0.0.1:47991] [--accounts PATH | --apple-config PATH] [--discovery 127.0.0.1:47992]"
         );
         return Ok(());
     };
     let token = admin_token()?;
-    let discovery = config
-        .accounts
-        .as_ref()
-        .map(|file| Discovery::load(file, token.as_deref()))
-        .transpose()?;
+    let discovery = Directory::open(&config, token.as_deref()).await?;
     let udp = UdpSocket::bind(config.bind).await?;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|_| io::Error::other("could not initialise cookies"))?;
@@ -147,13 +193,13 @@ async fn main() -> io::Result<()> {
     } else {
         "disabled".to_owned()
     };
-    let discovery_address = if let Some(api) = &discovery {
+    let discovery_address = if let Some(service) = &discovery {
         Some(
             http(
                 &mut servers,
                 shutdown.subscribe(),
                 config.discovery,
-                api.router(),
+                service.router(),
             )
             .await?,
         )
@@ -182,7 +228,7 @@ async fn main() -> io::Result<()> {
             Some(result) = servers.join_next(), if !servers.is_empty() => return result?,
             _ = tick.tick() => {
                 coordinator.expire(Clock::now(start));
-                if let Some(api) = &discovery { api.expire(); }
+                if let Some(api) = &discovery { api.tick(); }
             }
             Some(query) = inbox.recv() => {
                 let _ = query.send(coordinator.stats(Clock::now(start)));

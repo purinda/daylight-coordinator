@@ -283,6 +283,77 @@ fn a_waiting_poll_hears_of_arrivals_and_retries_skip_every_limit() {
 }
 
 #[test]
+fn revoking_a_device_withdraws_its_listings_and_requests_and_refuses_new_ones() {
+    let mut directory = Directory::default();
+    let now = Instant::now();
+    let (own, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    directory.publish(OWNER, own, "Studio".into(), now).unwrap();
+    directory
+        .publish(PEER, other, "MacBook".into(), now)
+        .unwrap();
+    directory
+        .publish(OTHER, own, "Elsewhere".into(), now)
+        .unwrap();
+    // The owner sent a request to its peer's listing, and the peer to the
+    // owner's. A poll waits on the owner's listing.
+    let sent = Uuid::from_u128(10);
+    directory
+        .submit(OWNER, other, payload(1), sent, now)
+        .unwrap();
+    let received = Uuid::from_u128(11);
+    directory
+        .submit(PEER, own, payload(2), received, now)
+        .unwrap();
+    let kept = Uuid::from_u128(12);
+    let third = Device {
+        account: 1,
+        owner: 4,
+    };
+    directory
+        .submit(third, other, payload(3), kept, now)
+        .unwrap();
+    let batch_before = batch(directory.collect(OWNER, own, None, now, false));
+    assert_eq!(delivered(&batch_before), [received.to_string()]);
+    let mut poll = waiter(directory.collect(
+        OWNER,
+        own,
+        Some(Cursor::parse(&batch_before.cursor).unwrap()),
+        now,
+        true,
+    ));
+
+    directory.revoke(OWNER.owner, now);
+    // Its listing, the requests queued for it and its waiting poll are gone.
+    assert!(matches!(
+        poll.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    let hosts = directory.list(PEER, now).hosts;
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].id, other.to_string());
+    // Its request to the peer is never delivered; other senders' stay.
+    let remaining = batch(directory.collect(PEER, other, None, now, false));
+    assert_eq!(delivered(&remaining), [kept.to_string()]);
+    // Another account is untouched.
+    assert_eq!(directory.list(OTHER, now).hosts[0].name, "Elsewhere");
+
+    // A request that authenticated just before revocation changes nothing.
+    let unauthorized = Err(StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        directory.publish(OWNER, own, "Studio".into(), now),
+        unauthorized
+    );
+    assert_eq!(
+        directory.submit(OWNER, other, payload(4), Uuid::from_u128(13), now),
+        Err(Refusal::from(StatusCode::UNAUTHORIZED))
+    );
+    assert_eq!(directory.list(PEER, now).hosts.len(), 1);
+    // The refusal is bounded in time. Owner numbers are never reused.
+    directory.expire(now + REVOKED);
+    assert!(directory.revoked.is_empty());
+}
+
+#[test]
 fn process_limits_bound_held_requests_and_waiting_polls() {
     let mut directory = Directory::default();
     let now = Instant::now();

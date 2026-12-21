@@ -192,6 +192,12 @@ impl Inbox {
         }
     }
 
+    /// Drops every request from `sender`, whose credential was revoked.
+    /// None of them is delivered afterwards, and none counts against a limit.
+    pub fn forget(&mut self, sender: usize) {
+        self.requests.retain(|request| request.sender != sender);
+    }
+
     /// Settles the requests a batch with this cursor carried. A cursor from
     /// another inbox acknowledges nothing, and none can settle a request that
     /// has not yet been delivered.

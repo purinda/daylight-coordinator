@@ -1,7 +1,8 @@
 //! Optional loopback API. A device credential authorizes presence, and
 //! opaque wake requests between devices on the same account. Neither grants
-//! access to a host. The account and device numbers are local to this
-//! process.
+//! access to a host. The account and device numbers come from the
+//! credentials: local to this process for the test account file, stored
+//! with each session for Sign in with Apple.
 mod inbox;
 
 use axum::{
@@ -41,6 +42,10 @@ const MAX_REQUESTS: usize = 8192;
 const MAX_WAITING: usize = 256;
 /// Suggested pause for a poll that found every waiting place taken.
 const WAITING_RETRY: Duration = Duration::from_secs(5);
+/// How long a revoked device stays refused after revocation. A request
+/// that authenticated just before revocation cannot publish or queue
+/// anything afterwards. Owner numbers are never reused.
+const REVOKED: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,10 +54,24 @@ struct Credential {
     account: String,
 }
 
-#[derive(Clone, Copy)]
-struct Device {
-    account: usize,
-    owner: usize,
+/// A credential's account, and the device that holds it. Owner numbers
+/// identify one device credential and are never reused for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub account: usize,
+    pub owner: usize,
+}
+
+/// Resolves the SHA-256 digest of a bearer token to the device it
+/// currently authorizes.
+pub trait Credentials: Send + Sync {
+    fn device(&self, digest: &[u8; 32]) -> Option<Device>;
+}
+
+impl Credentials for HashMap<[u8; 32], Device> {
+    fn device(&self, digest: &[u8; 32]) -> Option<Device> {
+        self.get(digest).copied()
+    }
 }
 
 struct Presence {
@@ -126,6 +145,8 @@ struct Directory {
     /// nothing about other accounts' activity.
     epochs: RandomState,
     leases: u64,
+    /// Recently revoked owners, and when each may be forgotten.
+    revoked: HashMap<usize, Instant>,
 }
 
 impl Directory {
@@ -134,6 +155,26 @@ impl Directory {
             presence.inbox.expire(now);
             presence.expires > now
         });
+        self.revoked.retain(|_, until| *until > now);
+    }
+
+    /// Withdraws everything a device published or sent: its listings, with
+    /// their queued requests and any waiting poll, and its requests for
+    /// other listings. It cannot publish or send again.
+    fn revoke(&mut self, owner: usize, now: Instant) {
+        self.expire(now);
+        self.listings.retain(|_, presence| presence.owner != owner);
+        for presence in self.listings.values_mut() {
+            presence.inbox.forget(owner);
+        }
+        self.revoked.insert(owner, now + REVOKED);
+    }
+
+    fn admit(&self, caller: Device) -> Result<(), StatusCode> {
+        if self.revoked.contains_key(&caller.owner) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
     }
 
     fn publish(
@@ -144,6 +185,7 @@ impl Directory {
         now: Instant,
     ) -> Result<(), StatusCode> {
         self.expire(now);
+        self.admit(caller)?;
         let key = (caller.account, id);
         if let Some(existing) = self.listings.get_mut(&key) {
             if existing.owner != caller.owner {
@@ -221,6 +263,7 @@ impl Directory {
         now: Instant,
     ) -> Result<Receipt, Refusal> {
         self.expire(now);
+        self.admit(caller)?;
         let held: usize = self.listings.values().map(|l| l.inbox.held()).sum();
         let listing = self
             .listings
@@ -287,19 +330,32 @@ impl Directory {
 }
 
 pub struct Discovery {
-    tokens: HashMap<[u8; 32], Device>,
+    credentials: Arc<dyn Credentials>,
     directory: Mutex<Directory>,
 }
 
-fn digest(token: &str) -> [u8; 32] {
+/// The SHA-256 digest of a token's ASCII form. Only digests are kept.
+pub fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-fn valid_token(token: &str) -> bool {
+/// Exactly 64 lowercase hexadecimal digits, the form of every token.
+pub fn valid_token(token: &str) -> bool {
     token.len() == 64
         && token
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The digest of the request's bearer token. Requires exactly one
+/// Authorization field, the Bearer scheme and a well-formed token.
+pub fn bearer(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") || !valid_token(token) {
+        return None;
+    }
+    Some(digest(token))
 }
 
 impl Discovery {
@@ -349,34 +405,54 @@ impl Discovery {
                 return None;
             }
         }
-        Some(Self {
-            tokens,
+        Some(Self::new(Arc::new(tokens)))
+    }
+
+    /// A directory whose callers are resolved by `credentials`.
+    pub fn new(credentials: Arc<dyn Credentials>) -> Self {
+        Self {
+            credentials,
             directory: Mutex::new(Directory::default()),
-        })
+        }
     }
 
     pub fn expire(&self) {
         self.directory.lock().unwrap().expire(Instant::now());
     }
 
-    fn authenticate(&self, headers: &HeaderMap) -> Option<Device> {
-        let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
-        if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") || !valid_token(token)
-        {
-            return None;
-        }
-        self.tokens.get(&digest(token)).copied()
+    /// Withdraws the listings and requests of a device whose credential
+    /// was revoked. Call it after the credential stops authenticating.
+    pub fn revoke(&self, owner: usize) {
+        self.directory.lock().unwrap().revoke(owner, Instant::now());
     }
 
-    pub fn router(self: &Arc<Self>) -> Router {
+    fn authenticate(&self, headers: &HeaderMap) -> Option<Device> {
+        self.credentials.device(&bearer(headers)?)
+    }
+
+    fn routes() -> Router<Arc<Self>> {
         Router::new()
             .route("/v1/hosts", get(list))
             .route("/v1/hosts/{id}", put(register).delete(remove))
             .route("/v1/hosts/{id}/requests", get(collect).post(submit))
             .route("/v1/hosts/{id}/requests/{request}", delete(cancel))
+    }
+
+    /// The whole listener for the test account file. Every path requires a
+    /// device credential.
+    pub fn router(self: &Arc<Self>) -> Router {
+        Self::routes()
             .layer(DefaultBodyLimit::max(1024))
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
+            .with_state(self.clone())
+    }
+
+    /// Only the directory's own paths, each requiring a device credential,
+    /// to share a listener with other routes.
+    pub fn directory_routes(self: &Arc<Self>) -> Router {
+        Self::routes()
+            .route_layer(DefaultBodyLimit::max(1024))
+            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
     }
 }
