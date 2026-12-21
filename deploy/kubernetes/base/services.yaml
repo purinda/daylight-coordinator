@@ -1,0 +1,44 @@
+# Two passthrough load balancers. They may share one IPv4 address or use
+# two. externalTrafficPolicy: Local delivers packets without source NAT, so
+# the coordinator observes each peer's public address and port, and the
+# proxy rate-limits by real client address. The coordinator is IPv4-only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daylight-rendezvous
+  labels:
+    app.kubernetes.io/name: daylight-coordinator
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ipFamilyPolicy: SingleStack
+  ipFamilies:
+    - IPv4
+  selector:
+    app.kubernetes.io/name: daylight-coordinator
+  ports:
+    - name: rendezvous
+      protocol: UDP
+      port: 47990
+      targetPort: rendezvous
+---
+# HTTPS only. There is no plaintext listener in the pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daylight-api
+  labels:
+    app.kubernetes.io/name: daylight-coordinator
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ipFamilyPolicy: SingleStack
+  ipFamilies:
+    - IPv4
+  selector:
+    app.kubernetes.io/name: daylight-coordinator
+  ports:
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: https

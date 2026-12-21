@@ -1,0 +1,27 @@
+# Platform-neutral Daylight coordinator. Use an overlay to set the image,
+# stable addresses and platform annotations. See docs/kubernetes.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: daylight
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: daylight
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - persistentvolumeclaim.yaml
+  - deployment.yaml
+  - services.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  # The name gains a content hash, so a proxy change rolls the pod.
+  - name: daylight-tls-proxy
+    files:
+      - nginx.conf=tls-proxy.conf
+images:
+  # Placeholder for the image built from this repository. Overlays replace
+  # it with a registry path and digest.
+  - name: daylight-coordinator
+    newName: registry.invalid/daylight/daylight-coordinator
+    newTag: unset

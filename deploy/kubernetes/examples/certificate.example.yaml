@@ -1,0 +1,21 @@
+# Optional cert-manager Certificate for the HTTPS listener. The pod has no
+# port 80, so the issuer must use a DNS-01 solver. Replace the hostname and
+# issuer, then apply it on its own (it is not part of the kustomization).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: daylight-api
+  namespace: daylight
+spec:
+  secretName: daylight-api-tls
+  dnsNames:
+    - connect.example.com
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt-dns01
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  # Renew 30 days before a 90-day certificate expires.
+  renewBefore: 720h

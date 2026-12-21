@@ -1,0 +1,41 @@
+# Enforced only where the CNI supports NetworkPolicy (GKE with network
+# policy or Dataplane V2, MicroK8s with Calico). Replies to admitted UDP
+# and TCP flows are allowed by connection tracking.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: daylight-coordinator
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: daylight-coordinator
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: UDP
+          port: 47990
+        - protocol: TCP
+          port: 8443
+  egress:
+    # Cluster DNS. Any destination, so NodeLocal DNSCache also works.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # HTTPS to Apple's public endpoints. Excludes private ranges and the
+    # link-local cloud metadata service.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

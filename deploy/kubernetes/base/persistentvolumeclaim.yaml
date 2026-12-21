@@ -1,0 +1,15 @@
+# SQLite sign-in sessions. Use block storage (GKE Persistent Disk, MicroK8s
+# hostpath). SQLite locking is unreliable on network file systems such as
+# NFS or Filestore. Omitting storageClassName selects the cluster default.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: daylight-data
+  labels:
+    app.kubernetes.io/name: daylight-coordinator
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

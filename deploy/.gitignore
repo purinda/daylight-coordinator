@@ -1,0 +1,10 @@
+# Credentials, certificates and rendered manifests never belong here.
+# Create Secrets out of band, as docs/kubernetes.md describes.
+*.p8
+*.key
+*.pem
+*.crt
+*.sqlite*
+secrets/
+rendered/
+apple-config.json

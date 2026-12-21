@@ -1,0 +1,17 @@
+# GKE: external passthrough Network Load Balancers on reserved regional
+# static IPv4 addresses, Persistent Disk via the default standard-rwo class.
+# Replace every REQUIRED value; validate.sh --release rejects placeholders.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  # REQUIRED: the pushed image, for example
+  # us-central1-docker.pkg.dev/PROJECT/daylight/daylight-coordinator,
+  # pinned by digest.
+  - name: daylight-coordinator
+    newName: registry.invalid/daylight/daylight-coordinator
+    newTag: unset
+    # digest: sha256:<64 hex digits>
+patches:
+  - path: services.yaml

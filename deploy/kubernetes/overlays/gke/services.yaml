@@ -1,0 +1,16 @@
+# REQUIRED: reserved regional static external IPv4 addresses in the
+# cluster's region. GKE still honours spec.loadBalancerIP. The two may be
+# the same address because the protocols and ports differ.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daylight-rendezvous
+spec:
+  loadBalancerIP: 203.0.113.10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: daylight-api
+spec:
+  loadBalancerIP: 203.0.113.11

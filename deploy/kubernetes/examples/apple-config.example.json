@@ -1,0 +1,8 @@
+{
+  "service_id": "com.example.daylight.signin",
+  "team_id": "ABCDE12345",
+  "key_id": "ABC123DEFG",
+  "private_key_path": "/etc/daylight/apple/AuthKey.p8",
+  "public_origin": "https://connect.example.com",
+  "database_path": "/var/lib/daylight/sessions.sqlite3"
+}
