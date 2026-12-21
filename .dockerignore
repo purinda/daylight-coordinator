@@ -1,0 +1,19 @@
+# Allowlist: send only what the release build compiles or embeds. Everything
+# else, including build output, Git metadata, local credentials and
+# databases, stays out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!web
+
+# Never send keys, credentials or local databases, even from an allowed
+# directory.
+**/*.p8
+**/*.pem
+**/*.key
+**/.env
+**/.env.*
+**/accounts*.json
+**/*.sqlite*
+**/.DS_Store
