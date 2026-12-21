@@ -42,9 +42,9 @@ Standard.
 - A `LoadBalancer` implementation that supports UDP and preserves client
   source addresses with `externalTrafficPolicy: Local`. On GKE this is
   the external passthrough Network Load Balancer. On MicroK8s use the
-  `metallb` addon. Never put an HTTP Ingress or other L7 proxy in front.
-  It would hide client addresses from the rate limits and terminate TLS
-  outside the pod.
+  `metallb` addon. A reverse proxy for HTTPS needs the trusted gateway
+  configuration below so that each visitor gets a separate rate limit.
+  UDP always travels directly to the service.
 - A default StorageClass backed by block storage with `ReadWriteOnce`.
   GKE uses `standard-rwo` by default. MicroK8s needs the
   `hostpath-storage` addon. Do not use NFS or Filestore, because SQLite
@@ -153,7 +153,38 @@ bare metal.
 sudo microk8s enable dns hostpath-storage metallb:203.0.113.10-203.0.113.10
 ```
 
-## DNS
+### MicroK8s behind an HTTPS gateway
+
+For a private cluster, reserve an address in the MetalLB pool outside DHCP.
+Forward **UDP 47990** from the public IPv4 address directly to the same port
+on that address. Preserve the public source IP and port of both Macs.
+The IP in the app is public even if the HTTPS domain uses a web proxy.
+
+For HTTPS, route the public name through the gateway. It must verify the
+pod certificate and hostname using SNI. Allow at least 35 seconds for
+requests and check `GET /v1/health` for 204. When Cloudflare proxies the
+name, use Full (strict), bypass caching, and accept the visitor header
+only from [Cloudflare's published networks](https://www.cloudflare.com/ips/).
+Replace `X-Real-IP` with the verified visitor address on every request.
+Keep credentials, URLs, bodies and identifying headers out of logs.
+
+Use the renderer with the reserved address, the private gateway address
+seen at the pod, and the **registry manifest digest** for the target CPU.
+It validates an isolated Kustomize overlay and prints the manifests without
+contacting Kubernetes. It restricts 8443 to the gateway and trusts its
+`X-Real-IP` for rate limits. UDP remains open. The gateway and web proxy
+can see directory traffic. Neither receives desktop, clipboard or file data.
+
+```sh
+python3 deploy/kubernetes/microk8s.py --vip "$METALLB_IP" --gateway "$GATEWAY_IP" --image "$IMAGE"
+```
+
+Use the rendered manifests for this topology in place of the default
+overlay in the deployment steps below. Check DNS and the TLS chain from
+outside the LAN. Verify the UDP route with two paired Macs on separate
+networks. An HTTPS health check alone cannot verify UDP forwarding.
+
+## DNS for a direct load balancer
 
 Create `A` records with a TTL of about 300 seconds.
 
