@@ -942,3 +942,38 @@ async fn unfinished_sign_ins_expire_and_ticks_purge_ended_sessions() {
         .await;
     assert_eq!(reply.status(), 401);
 }
+
+#[tokio::test]
+async fn logout_continues_after_the_http_client_disconnects() {
+    let harness = Harness::new().await;
+    let (studio, _) = harness.sign_in(SUBJECT).await;
+    let (laptop, _) = harness.sign_in(SUBJECT).await;
+    assert_eq!(harness.publish(&studio).await, 204);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {studio}").parse().unwrap(),
+    );
+
+    // Drop the HTTP handler at its first suspension point, after it has
+    // accepted a valid logout but before it can process the database reply.
+    let mut request = Box::pin(logout(State(harness.auth.clone()), headers));
+    std::future::poll_fn(|cx| {
+        let _ = request.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(request);
+
+    let digest = discovery::digest(&studio);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.auth.sessions.get(&digest, unix_now()).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the in-memory session remained live after disconnection");
+    assert_eq!(harness.hosts(&laptop).await, json!({"hosts": []}));
+    let harness = harness.restart().await;
+    assert_eq!(harness.publish(&studio).await, 401);
+}

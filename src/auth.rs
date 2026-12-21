@@ -98,6 +98,9 @@ pub struct Auth {
     pending: Mutex<Expiring<Pending>>,
     tickets: Mutex<Expiring<Ticket>>,
     store: Store,
+    // Keep the order of cache changes identical to committed transactions.
+    // Reads and long polls never wait for the database.
+    mutations: tokio::sync::Mutex<()>,
     sessions: Arc<Sessions>,
     discovery: Arc<Discovery>,
     purged: Mutex<Instant>,
@@ -128,6 +131,7 @@ impl Auth {
             pending: Mutex::new(Expiring::new(STATE_LIFETIME, MAX_PENDING)),
             tickets: Mutex::new(Expiring::new(TICKET_LIFETIME, MAX_TICKETS)),
             store,
+            mutations: tokio::sync::Mutex::new(()),
             sessions,
             discovery,
             purged: Mutex::new(Instant::now()),
@@ -369,7 +373,14 @@ async fn exchange(
     if !bool::from(challenge.as_bytes().ct_eq(ticket.challenge.as_bytes())) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    auth.login(ticket.subject).await.map(Json)
+    // SQLite work runs on the blocking pool and outlives the HTTP request.
+    // Finish applying any evictions even if the browser has gone away.
+    tokio::spawn(async move {
+        let _writer = auth.mutations.lock().await;
+        auth.login(ticket.subject).await.map(Json)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
 #[derive(Serialize)]
@@ -394,6 +405,16 @@ async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response {
     else {
         return unauthorized();
     };
+    // A disconnect must not leave a deleted credential usable in memory.
+    tokio::spawn(async move {
+        let _writer = auth.mutations.lock().await;
+        revoke(&auth, digest).await
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
+async fn revoke(auth: &Auth, digest: [u8; 32]) -> Response {
     match auth.store.logout(digest).await {
         Ok(Some(owner)) => {
             auth.sessions.remove(&digest);
