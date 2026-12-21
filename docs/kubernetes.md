@@ -186,8 +186,19 @@ kubelet uses it without mounting the credentials into either container.
 
 Use the rendered manifests for this topology in place of the default
 overlay in the deployment steps below. Check DNS and the TLS chain from
-outside the LAN. Verify the UDP route with two paired Macs on separate
-networks. An HTTPS health check alone cannot verify UDP forwarding.
+outside the LAN. Check the UDP service from the LAN, then test the router
+from an independent network using the direct public IPv4 address.
+
+```sh
+python3 tests/udp_smoke.py "$METALLB_IP" --expect-ip "$CLIENT_LAN_IP"
+python3 tests/udp_smoke.py "$PUBLIC_IP" --require-public --expect-ip "$CLIENT_PUBLIC_IP"
+```
+
+The probe checks the transaction and the observed source without creating
+a peer registration. Omit `--expect-ip` if the client's external IPv4 is
+unknown. A translated source port can be normal on the client's NAT.
+Testing the WAN address from inside the LAN only checks hairpin routing.
+Finish with two paired Macs on separate networks to verify a direct stream.
 
 ## DNS for a direct load balancer
 
