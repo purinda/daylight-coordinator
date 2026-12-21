@@ -25,7 +25,7 @@ def overlay(vip, gateway, repository, digest, pull_secret):
         patches.append({
             "target": {"kind": "Service", "name": name},
             "patch": json.dumps([{"op": "replace",
-                                  "path": "/metadata/annotations/metallb.universe.tf~1loadBalancerIPs",
+                                  "path": "/metadata/annotations/metallb.io~1loadBalancerIPs",
                                   "value": vip}]),
         })
     if pull_secret:

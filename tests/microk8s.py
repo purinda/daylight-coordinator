@@ -21,7 +21,9 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         body = result.stdout
         self.assertIn("image: " + IMAGE, body)
-        self.assertEqual(body.count("loadBalancerIPs: 10.0.0.90"), 2)
+        self.assertEqual(body.count("metallb.io/loadBalancerIPs: 10.0.0.90"), 2)
+        self.assertEqual(body.count("metallb.io/allow-shared-ip: daylight"), 2)
+        self.assertNotIn("metallb.universe.tf/", body)
         self.assertIn("set_real_ip_from 10.0.0.2/32; real_ip_header X-Real-IP;", body)
         self.assertIn("include /etc/daylight/proxy/*-trusted.conf;", body)
         self.assertIn("cidr: 10.0.0.2/32", body)

@@ -1,4 +1,4 @@
-# REQUIRED: a public IPv4 address in the MetalLB pool. Both Services share
+# REQUIRED: a reserved IPv4 address in the MetalLB pool. Both Services share
 # it through the same sharing key, because the ports differ. To use two
 # addresses, give each Service its own address and remove allow-shared-ip.
 apiVersion: v1
@@ -6,13 +6,13 @@ kind: Service
 metadata:
   name: daylight-rendezvous
   annotations:
-    metallb.universe.tf/loadBalancerIPs: 203.0.113.10
-    metallb.universe.tf/allow-shared-ip: daylight
+    metallb.io/loadBalancerIPs: 203.0.113.10
+    metallb.io/allow-shared-ip: daylight
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: daylight-api
   annotations:
-    metallb.universe.tf/loadBalancerIPs: 203.0.113.10
-    metallb.universe.tf/allow-shared-ip: daylight
+    metallb.io/loadBalancerIPs: 203.0.113.10
+    metallb.io/allow-shared-ip: daylight
