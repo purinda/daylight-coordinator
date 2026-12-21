@@ -4,11 +4,10 @@
 #   docker run --rm -p 47990:47990/udp daylight-coordinator:dev
 #
 # Both stages use the same Debian release (13, trixie) so the binary never
-# needs a newer glibc than the runtime provides. Tags are pinned to exact
-# releases. Add the matching @sha256 digests for a release build, as
-# docs/kubernetes.md describes.
-ARG RUST_IMAGE=docker.io/library/rust:1.98.1-trixie
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
+# needs a newer glibc than the runtime provides. Pin the multi-platform indexes to keep both
+# the Apple Silicon development build and AMD64 deployment reproducible.
+ARG RUST_IMAGE=docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
@@ -17,9 +16,11 @@ COPY . .
 # The full Rust image carries the C toolchain that the bundled SQLite and
 # aws-lc builds need. Cache mounts keep crate downloads and incremental
 # output between local builds. They never reach the final image.
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked \
+    --mount=type=cache,id=daylight-coordinator-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --release --locked --bin daylight-coordinator \
  && install -D -m 0555 target/release/daylight-coordinator /out/daylight-coordinator
 # The runtime image provides glibc, libgcc, libstdc++, OpenSSL 3 and the CA

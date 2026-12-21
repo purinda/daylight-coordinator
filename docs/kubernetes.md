@@ -71,7 +71,7 @@ from reserved ranges (`registry.invalid`, `203.0.113.x`). The
 | Value | Where it goes |
 | --- | --- |
 | Coordinator image path and `sha256` digest | `images` in `overlays/<platform>/kustomization.yaml` |
-| Proxy image digest | Add an `images` entry for `docker.io/nginxinc/nginx-unprivileged` with `digest:` to the overlay |
+| Proxy image digest | Pinned in the base Deployment |
 | Stable public IPv4 address for UDP, and one for HTTPS (may be the same on MicroK8s) | `overlays/<platform>/services.yaml` |
 | Public hostname, for example `connect.example.com` | DNS, the TLS certificate and `public_origin` |
 | Apple Services ID, Team ID, Key ID and `.p8` private key | Secret `daylight-apple` |
@@ -79,8 +79,8 @@ from reserved ranges (`registry.invalid`, `203.0.113.x`). The
 | Owner dashboard token (optional) | Secret `daylight-admin` |
 | Volume size or StorageClass (optional) | Patch `daylight-data` in the overlay. The default is 1 GiB of the cluster default class. |
 
-The proxy image is pinned to `1.28.0-alpine`. Check for the current
-stable nginx patch release before launch. The proxy needs nginx 1.27.4 or
+The proxy uses the stable Alpine multi-platform digest (nginx 1.30.6).
+Check for security updates before launch. The proxy needs nginx 1.27.4 or
 later for `ssl_certificate_cache`.
 
 ## Build the image
@@ -109,13 +109,11 @@ images:
   - name: daylight-coordinator
     newName: us-central1-docker.pkg.dev/PROJECT/daylight/daylight-coordinator
     digest: sha256:<digest from the push>
-  - name: docker.io/nginxinc/nginx-unprivileged
-    digest: sha256:<digest of 1.28.0-alpine or its successor>
 ```
 
 `docker buildx imagetools inspect <image>:<tag>` reports a published tag's
-digest. For release builds, also pin the two `ARG` base images in the
-Dockerfile by digest.
+digest. Update the pinned indexes in the Dockerfile and Deployment together
+with any base image upgrades. Set `--build-arg CARGO_BUILD_JOBS=1` on a shared builder.
 
 ### Try the HTTPS path locally
 
@@ -142,7 +140,7 @@ docker run -d --name daylight-test-proxy --network container:daylight-test \
   --read-only --tmpfs /tmp --user 101:101 --cap-drop ALL \
   -v "$PWD/deploy/kubernetes/base/tls-proxy.conf:/etc/daylight/proxy/nginx.conf:ro" \
   -v "$dir/tls:/etc/daylight/tls:ro" \
-  docker.io/nginxinc/nginx-unprivileged:1.28.0-alpine \
+  docker.io/nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03 \
   nginx -c /etc/daylight/proxy/nginx.conf -e stderr
 
 curl --cacert "$dir/tls/tls.crt" --resolve connect.test:8443:127.0.0.1 \
