@@ -1,0 +1,353 @@
+# Run the coordinator on Kubernetes
+
+This guide packages the coordinator for a small, single-pod launch on GKE
+or MicroK8s. Everything here can be built and validated offline. Creating
+secrets, pushing images and applying manifests are operator steps that
+change a registry or cluster.
+
+## What gets deployed
+
+One pod in the `daylight` namespace runs two containers.
+
+| Container | Listens on | Purpose |
+| --- | --- | --- |
+| `coordinator` | UDP `0.0.0.0:47990` | Rendezvous. Published by the `daylight-rendezvous` UDP load balancer. |
+| | TCP `127.0.0.1:47992` | Device directory and Apple sign-in. Loopback only. |
+| | TCP `127.0.0.1:47991` | Owner dashboard. Off unless the `daylight-admin` Secret exists. Never published. |
+| `tls-proxy` | TCP `8443` (TLS) | nginx. Published as port 443 by the `daylight-api` load balancer. Forwards `/v1/health`, `/v1/hosts`, `/v1/hosts/*` and `/v1/auth/*` to `127.0.0.1:47992`. Every other path returns 404. |
+
+The pod has no plaintext listener outside its loopback interface. The
+coordinator runs with these arguments.
+
+```text
+--bind 0.0.0.0:47990 --discovery 127.0.0.1:47992 --apple-config /etc/daylight/apple/config.json
+```
+
+Leases, cookies and wake requests live in process memory. The Deployment
+therefore runs exactly one replica with the `Recreate` strategy. Never
+scale it up. A restart or upgrade clears that state and devices register
+again within about 30 seconds. Sign-in sessions survive because SQLite
+stores them on the `daylight-data` volume at
+`/var/lib/daylight/sessions.sqlite3`.
+
+Both containers run as non-root users with read-only root file systems.
+They drop every capability, use the `RuntimeDefault` seccomp profile and
+have CPU, memory and scratch-space limits. The pod mounts no service
+account token. The namespace enforces the `restricted` Pod Security
+Standard.
+
+## Prerequisites
+
+- Kubernetes 1.27 or later, and kubectl 1.27 or later locally.
+- A `LoadBalancer` implementation that supports UDP and preserves client
+  source addresses with `externalTrafficPolicy: Local`. On GKE this is
+  the external passthrough Network Load Balancer. On MicroK8s use the
+  `metallb` addon. Never put an HTTP Ingress or other L7 proxy in front.
+  It would hide client addresses from the rate limits and terminate TLS
+  outside the pod.
+- A default StorageClass backed by block storage with `ReadWriteOnce`.
+  GKE uses `standard-rwo` by default. MicroK8s needs the
+  `hostpath-storage` addon. Do not use NFS or Filestore, because SQLite
+  locking is unreliable on network file systems.
+- NetworkPolicy enforcement is recommended. GKE needs network policy
+  enforcement or Dataplane V2. MicroK8s enforces policies with its
+  default Calico CNI. Without enforcement, the policy has no effect.
+- Node clocks synchronised by NTP. Signed peer claims must be within
+  30 seconds of the server clock.
+- Egress from the pod to cluster DNS and to Apple over HTTPS on TCP 443.
+  The NetworkPolicy allows exactly these, and blocks private ranges and
+  the cloud metadata address.
+- A container registry the cluster can pull from, such as Artifact
+  Registry for GKE.
+- Optionally, cert-manager with a DNS-01 issuer. The pod has no port 80,
+  so HTTP-01 challenges cannot work.
+
+## Values you must supply
+
+The repository holds no secret values. The overlays contain placeholders
+from reserved ranges (`registry.invalid`, `203.0.113.x`). The
+`validate.sh --release` command rejects any placeholder that remains.
+
+| Value | Where it goes |
+| --- | --- |
+| Coordinator image path and `sha256` digest | `images` in `overlays/<platform>/kustomization.yaml` |
+| Proxy image digest | Add an `images` entry for `docker.io/nginxinc/nginx-unprivileged` with `digest:` to the overlay |
+| Stable public IPv4 address for UDP, and one for HTTPS (may be the same on MicroK8s) | `overlays/<platform>/services.yaml` |
+| Public hostname, for example `connect.example.com` | DNS, the TLS certificate and `public_origin` |
+| Apple Services ID, Team ID, Key ID and `.p8` private key | Secret `daylight-apple` |
+| TLS certificate and key for the hostname | Secret `daylight-api-tls` (type `kubernetes.io/tls`) |
+| Owner dashboard token (optional) | Secret `daylight-admin` |
+| Volume size or StorageClass (optional) | Patch `daylight-data` in the overlay. The default is 1 GiB of the cluster default class. |
+
+The proxy image is pinned to `1.28.0-alpine`. Check for the current
+stable nginx patch release before launch. The proxy needs nginx 1.27.4 or
+later for `ssl_certificate_cache`.
+
+## Build the image
+
+The Dockerfile compiles with `cargo build --release --locked` on
+`rust:1.98.1-trixie`. It copies the binary into
+`gcr.io/distroless/cc-debian13:nonroot`, which provides CA roots for
+outbound HTTPS to Apple. The image runs as UID 65532. The build fails if
+the binary links a shared library the runtime image lacks. The
+`.dockerignore` file sends only `Cargo.toml`, `Cargo.lock`, `src/` and
+`web/` to the build.
+
+```sh
+docker build -t daylight-coordinator:dev .
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:47990:47990/udp daylight-coordinator:dev
+```
+
+The second command prints `udp=0.0.0.0:47990 admin=disabled`. Build for
+the nodes' architecture, for example
+`docker buildx build --platform linux/amd64`. After pushing, record the
+image digest and place it in the overlay.
+
+```yaml
+images:
+  - name: daylight-coordinator
+    newName: us-central1-docker.pkg.dev/PROJECT/daylight/daylight-coordinator
+    digest: sha256:<digest from the push>
+  - name: docker.io/nginxinc/nginx-unprivileged
+    digest: sha256:<digest of 1.28.0-alpine or its successor>
+```
+
+`docker buildx imagetools inspect <image>:<tag>` reports a published tag's
+digest. For release builds, also pin the two `ARG` base images in the
+Dockerfile by digest.
+
+### Try the HTTPS path locally
+
+The directory listens only on loopback inside its container, so attach
+the proxy to the coordinator's network namespace. This example uses a
+throwaway self-signed certificate and a test Apple configuration. Put
+both outside the repository.
+
+```sh
+dir="$(mktemp -d)" && mkdir "$dir/tls"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -subj /CN=connect.test -addext subjectAltName=DNS:connect.test \
+  -keyout "$dir/tls/tls.key" -out "$dir/tls/tls.crt"
+chmod 0444 "$dir/tls/tls.key"   # test key only, readable by the proxy user
+
+# The database lives in a tmpfs, so each run starts empty.
+docker run -d --name daylight-test --read-only --tmpfs /tmp \
+  --mount type=tmpfs,destination=/var/lib/daylight,tmpfs-mode=1777 \
+  -v /path/to/test-apple:/etc/daylight/apple:ro \
+  -p 127.0.0.1:8443:8443 -p 127.0.0.1:47990:47990/udp \
+  daylight-coordinator:dev --bind 0.0.0.0:47990 --discovery 127.0.0.1:47992 \
+  --apple-config /etc/daylight/apple/config.json
+docker run -d --name daylight-test-proxy --network container:daylight-test \
+  --read-only --tmpfs /tmp --user 101:101 --cap-drop ALL \
+  -v "$PWD/deploy/kubernetes/base/tls-proxy.conf:/etc/daylight/proxy/nginx.conf:ro" \
+  -v "$dir/tls:/etc/daylight/tls:ro" \
+  docker.io/nginxinc/nginx-unprivileged:1.28.0-alpine \
+  nginx -c /etc/daylight/proxy/nginx.conf -e stderr
+
+curl --cacert "$dir/tls/tls.crt" --resolve connect.test:8443:127.0.0.1 \
+  -sS -o /dev/null -w '%{http_code}\n' https://connect.test:8443/v1/health  # 204
+curl --cacert "$dir/tls/tls.crt" --resolve connect.test:8443:127.0.0.1 \
+  -sS -o /dev/null -w '%{http_code}\n' https://connect.test:8443/            # 404
+docker rm -f daylight-test-proxy daylight-test
+rm -r "$dir"
+```
+
+## Stable IPv4 addresses
+
+The coordinator is IPv4-only. Both Services request a single-stack IPv4
+address. Clients keep using these addresses, so reserve them and never let
+them float.
+
+**GKE.** Reserve two regional external addresses in the cluster's region.
+Put them in `overlays/gke/services.yaml`.
+
+```sh
+gcloud compute addresses create daylight-rendezvous daylight-api --region=REGION
+gcloud compute addresses list --filter='name~^daylight-' --format='table(name,address)'
+```
+
+**MicroK8s.** Enable the addons with a MetalLB pool that holds the
+host's public IPv4 address, or a routed address. Put the address in
+`overlays/microk8s/services.yaml`. Both Services share one address
+through the `allow-shared-ip` key. MetalLB's layer 2 mode needs a network
+that honours ARP for that address. Most cloud VPCs do not, so use GKE or
+bare metal.
+
+```sh
+sudo microk8s enable dns hostpath-storage metallb:203.0.113.10-203.0.113.10
+```
+
+## DNS
+
+Create `A` records with a TTL of about 300 seconds.
+
+| Name | Points to |
+| --- | --- |
+| `connect.example.com` | The `daylight-api` address |
+| Rendezvous name configured in the app, if it uses one | The `daylight-rendezvous` address |
+
+Do not publish `AAAA` records. The coordinator does not serve IPv6, and
+clients that prefer IPv6 would fail. If you use CAA records, allow your
+certificate authority.
+
+## Secrets
+
+Create the namespace first, then the Secrets. Keep the source files in a
+password manager or secret store, outside this repository. The
+`deploy/.gitignore` file blocks common key file names as a backstop.
+
+```sh
+kubectl apply -f deploy/kubernetes/base/namespace.yaml
+```
+
+**Apple sign-in.** Start from
+`deploy/kubernetes/examples/apple-config.example.json`. Keep
+`private_key_path` at `/etc/daylight/apple/AuthKey.p8` and
+`database_path` at `/var/lib/daylight/sessions.sqlite3`. Set
+`public_origin` to `https://` plus the public hostname, with no path or
+trailing slash. Register the same domain and the return URL that the
+server defines under `/v1/auth/` with the Services ID in the Apple
+Developer portal.
+
+```sh
+kubectl -n daylight create secret generic daylight-apple \
+  --from-file=config.json=/secure/path/apple-config.json \
+  --from-file=AuthKey.p8=/secure/path/AuthKey_KEYID.p8
+```
+
+The pod mounts both files read-only at `/etc/daylight/apple` with mode
+0440. Only the coordinator container can see them. The pod does not
+start until this Secret exists.
+
+**TLS.** Use cert-manager with a DNS-01 issuer
+(`deploy/kubernetes/examples/certificate.example.yaml` writes
+`daylight-api-tls`), or load a certificate yourself.
+
+```sh
+kubectl -n daylight create secret tls daylight-api-tls \
+  --cert=/secure/path/fullchain.pem --key=/secure/path/privkey.pem
+```
+
+**Owner dashboard (optional).** Generate the token as
+[the dashboard guide](dashboard.md) describes. The command reads it at a
+hidden prompt and passes it on standard input, never as an argument.
+
+```sh
+(
+  printf 'Owner password (64 hex characters) '
+  IFS= read -rs token
+  printf '\n'
+  printf '%s' "$token" | kubectl -n daylight create secret generic daylight-admin \
+    --from-file=token=/dev/stdin
+)
+```
+
+## TLS renewal
+
+The proxy loads the certificate during the TLS handshake and checks the
+files for changes every minute. When the Secret changes, Kubernetes
+updates the mounted files within about a minute and the proxy serves the
+new certificate. The pod does not restart, so in-memory state survives.
+cert-manager renews 30 days before expiry with the example settings. To
+renew by hand, replace the Secret.
+
+```sh
+kubectl -n daylight create secret tls daylight-api-tls \
+  --cert=/secure/path/fullchain.pem --key=/secure/path/privkey.pem \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+To check what clients receive, run this command. Monitor expiry
+independently.
+
+```sh
+openssl s_client -connect connect.example.com:443 -servername connect.example.com \
+  </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate
+```
+
+## Validate locally
+
+These checks never contact a cluster. The script renders each target with
+`kubectl kustomize` against an empty kubeconfig.
+
+```sh
+bash deploy/kubernetes/validate.sh                # base, gke and microk8s
+bash deploy/kubernetes/validate.sh --release gke  # also rejects placeholders and tags without digests
+bash deploy/kubernetes/validate.sh --proxy        # also runs nginx -t in the pinned proxy image
+kubectl kustomize deploy/kubernetes/overlays/gke --kubeconfig /dev/null  # inspect the output
+```
+
+The script checks the following:
+
+- one replica with `Recreate`, and no Secret objects
+- the agreed coordinator arguments, with no `--accounts` or `--admin`
+- read-only roots, dropped capabilities, seccomp, non-root users, no
+  service account token and no host namespaces or ports
+- two `LoadBalancer` Services with `externalTrafficPolicy: Local`
+- a proxy with only the loopback upstream, TLS on every listener, a read
+  timeout above the 25-second poll and an access log without addresses,
+  paths or headers
+- pinned images, with digests in `--release` mode
+- no key or certificate files under `deploy/`
+
+`--proxy` needs Docker. It pulls the proxy image, then runs it with
+networking disabled. For schema checks, pipe the rendered output to
+`kubeconform -strict -summary`. That tool downloads schemas from GitHub.
+
+## Deploy and verify
+
+Apply the overlay only after `validate.sh --release` passes for it.
+
+```sh
+kubectl apply -k deploy/kubernetes/overlays/gke
+kubectl -n daylight rollout status deploy/daylight-coordinator
+kubectl -n daylight get svc daylight-rendezvous daylight-api
+kubectl -n daylight logs deploy/daylight-coordinator -c coordinator
+curl -sS -o /dev/null -w '%{http_code}\n' https://connect.example.com/v1/health  # 204
+curl -sS -o /dev/null -w '%{http_code}\n' https://connect.example.com/           # 404
+```
+
+The coordinator log shows only its listening addresses, for example
+`udp=0.0.0.0:47990 admin=disabled` and `discovery=127.0.0.1:47992`.
+Check that each Service's external IP matches its reserved address. The
+pod becomes ready only when a health request travels through TLS, the
+proxy and the directory listener. The coordinator silently drops
+malformed UDP packets, so confirm rendezvous from two Daylight devices.
+
+## Private owner dashboard
+
+The dashboard stays on the pod's loopback interface. Reach it with an
+authenticated port forward. This needs `pods/portforward` permission in
+the namespace, so limit that role to owners.
+
+```sh
+kubectl -n daylight port-forward deploy/daylight-coordinator 47991:47991
+```
+
+Open [the local dashboard](http://127.0.0.1:47991/) and sign in as `owner`
+with the token. The coordinator reads `DAYLIGHT_ADMIN_TOKEN` at start.
+After creating, rotating or deleting `daylight-admin`, run
+`kubectl -n daylight rollout restart deploy/daylight-coordinator` at a
+quiet time, because the restart clears in-memory state.
+
+## Operations
+
+- **Upgrades.** Change the image digest and apply. `Recreate` stops the
+  old pod first, so expect a short interruption.
+- **Logs.** The proxy writes one JSON line per request. It records the
+  time, method, route class (for example `hosts` or `auth`), status,
+  upstream status, duration and byte counts. It records no client
+  address, path, query, header or body. Health probes are not logged.
+  The proxy logs errors only at `crit` and above, because lower levels
+  include client addresses and request lines.
+- **Proxy limits.** Each client address gets 10 requests per second with
+  a burst of 40 on `/v1/hosts*`, and 30 per minute with a burst of 10 on
+  `/v1/auth/*`. It can hold 32 open connections. Excess requests receive
+  429. Request bodies are limited to 4 KiB, or 16 KiB for `/v1/auth/*`.
+  The proxy waits up to 35 seconds for a response, which covers 25-second
+  long polls. Clients behind one shared NAT share a budget. Tune the
+  numbers in `deploy/kubernetes/base/tls-proxy.conf`. A change there rolls
+  the pod.
+- **Data.** Only sign-in sessions persist. Deleting the `daylight-data`
+  claim or the namespace signs every device out.
