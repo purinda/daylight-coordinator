@@ -19,7 +19,7 @@ def unicast(value):
     return str(ip)
 
 
-def overlay(vip, gateway, repository, digest):
+def overlay(vip, gateway, repository, digest, pull_secret):
     patches = []
     for name in ("daylight-rendezvous", "daylight-api"):
         patches.append({
@@ -27,6 +27,12 @@ def overlay(vip, gateway, repository, digest):
             "patch": json.dumps([{"op": "replace",
                                   "path": "/metadata/annotations/metallb.universe.tf~1loadBalancerIPs",
                                   "value": vip}]),
+        })
+    if pull_secret:
+        patches.append({
+            "target": {"kind": "Deployment", "name": "daylight-coordinator"},
+            "patch": json.dumps([{"op": "add", "path": "/spec/template/spec/imagePullSecrets",
+                                  "value": [{"name": pull_secret}]}]),
         })
     # Only the gateway is permitted to set the original visitor address.
     # Kubelet health checks from the local node are admitted independently.
@@ -60,7 +66,14 @@ def main():
     cli.add_argument("--vip", type=unicast, required=True, help="reserved MetalLB IP shared by UDP and HTTPS")
     cli.add_argument("--gateway", type=unicast, required=True, help="trusted HTTPS reverse proxy IP")
     cli.add_argument("--image", required=True, help="registry/repository@sha256:...")
+    cli.add_argument("--pull-secret", help="existing image pull Secret in the daylight namespace")
     args = cli.parse_args()
+    if args.pull_secret is not None and (
+        len(args.pull_secret) > 253
+        or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                   for label in args.pull_secret.split("."))
+    ):
+        cli.error("use a Secret name in the daylight namespace")
     if args.vip == args.gateway:
         cli.error("the gateway must have its own address")
     match = re.fullmatch(r"([a-z0-9.-]+(?::[0-9]{1,5})?/[a-z0-9._/-]+)@(sha256:[0-9a-f]{64})", args.image)
@@ -68,7 +81,7 @@ def main():
         cli.error("use a fully qualified image pinned by digest")
     with tempfile.TemporaryDirectory(dir=HERE / "overlays", prefix=".microk8s-") as path:
         folder = Path(path)
-        spec = overlay(args.vip, args.gateway, *match.groups())
+        spec = overlay(args.vip, args.gateway, *match.groups(), args.pull_secret)
         (folder / "kustomization.yaml").write_text(json.dumps(spec))
         subprocess.run(["bash", HERE / "validate.sh", "--release", folder.name], check=True, stdout=sys.stderr)
         subprocess.run(["kubectl", "kustomize", "--kubeconfig", "/dev/null", folder], check=True)

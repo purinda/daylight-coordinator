@@ -179,6 +179,11 @@ can see directory traffic. Neither receives desktop, clipboard or file data.
 python3 deploy/kubernetes/microk8s.py --vip "$METALLB_IP" --gateway "$GATEWAY_IP" --image "$IMAGE"
 ```
 
+For a private registry, add `--pull-secret daylight-registry`. Provision a
+pull-only `kubernetes.io/dockerconfigjson` Secret with that name in the
+`daylight` namespace first. The renderer includes only the reference. The
+kubelet uses it without mounting the credentials into either container.
+
 Use the rendered manifests for this topology in place of the default
 overlay in the deployment steps below. Check DNS and the TLS chain from
 outside the LAN. Verify the UDP route with two paired Macs on separate

@@ -8,9 +8,11 @@ RENDER = Path(__file__).resolve().parents[1] / "deploy/kubernetes/microk8s.py"
 IMAGE = "registry.test:5000/daylight@sha256:" + "a" * 64
 
 
-def render(vip="10.0.0.90", gateway="10.0.0.2", image=IMAGE):
-    return subprocess.run([sys.executable, RENDER, "--vip", vip, "--gateway", gateway, "--image", image],
-                          capture_output=True, text=True)
+def render(vip="10.0.0.90", gateway="10.0.0.2", image=IMAGE, pull_secret=None):
+    command = [sys.executable, RENDER, "--vip", vip, "--gateway", gateway, "--image", image]
+    if pull_secret is not None:
+        command.extend(["--pull-secret", pull_secret])
+    return subprocess.run(command, capture_output=True, text=True)
 
 
 class GatewayTests(unittest.TestCase):
@@ -26,6 +28,15 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("port: 8443", body)
         self.assertEqual(body.splitlines().count("  externalTrafficPolicy: Local"), 2)
         self.assertNotIn("registry.invalid", body)
+
+    def test_registry_secret_is_optional_and_only_referenced_by_name(self):
+        self.assertNotIn("imagePullSecrets:", render().stdout)
+        result = render(pull_secret="daylight-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("imagePullSecrets:", result.stdout)
+        self.assertIn("- name: daylight-registry", result.stdout)
+        self.assertNotIn("kind: Secret", result.stdout)
+        self.assertNotEqual(render(pull_secret="other/registry").returncode, 0)
 
     def test_rejects_ambiguous_origin_and_floating_image(self):
         for inputs in (dict(gateway="10.0.0.90"), dict(gateway="0.0.0.0/0"),
