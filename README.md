@@ -26,12 +26,14 @@ a second line such as `discovery=127.0.0.1:47992`.
 | --- | --- | --- |
 | UDP rendezvous | `127.0.0.1:47990` | Always on. Override with `--bind IPv4:port`. |
 | [Owner dashboard](docs/dashboard.md) | `127.0.0.1:47991` | Set `DAYLIGHT_ADMIN_TOKEN` to an independent 64-digit hexadecimal secret. Override the address with `--admin IPv4:port`. |
-| Device directory | `127.0.0.1:47992` | Supply `--accounts PATH`. Override the address with `--discovery IPv4:port`. |
+| Device directory | `127.0.0.1:47992` | Supply `--apple-config PATH` or, for tests, `--accounts PATH`. Override the address with `--discovery IPv4:port`. |
 
 The two HTTP listeners require loopback and use separate credentials. Keep
-them local. Never expose the dashboard through a public proxy. The device
-directory is for local integration tests pending authenticated account
-sign-in and an encrypted Internet transport.
+them local. Never expose the dashboard through a public proxy. The public API uses
+[Sign in with Apple](docs/apple-auth.md) through an HTTPS proxy. See the
+[Kubernetes guide](docs/kubernetes.md) for deployment, the private gateway
+option for MicroK8s and a local HTTPS smoke test. Keep the test account
+file off public servers.
 
 ## Device directory
 

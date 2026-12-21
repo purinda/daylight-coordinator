@@ -14,11 +14,31 @@ for a 4K stream off the coordinator.
 
 | Capability | Current status |
 | --- | --- |
-| Find a host on the same account | Configured Mac debug builds list hosts automatically using temporary device credentials. |
+| Find a host on the same account | Account-enabled builds list online Macs after sign-in. |
 | Ask a host to connect | The coordinator queues a client’s signed wake request for the host’s listing and delivers it only to that host. Cross-network tests with the app are pending. |
 | Connect two paired devices | Two endpoints on one Mac exchanged encrypted messages and video packets directly. Tests across different routers are still pending. |
-| Use the desktop over that connection | Configured Mac debug builds can offer **Try Over the Internet** after a local connection fails. Tests on one Mac cover the prompt, a direct desktop with generated video, input, audio and sharing. |
-| Sign in to an account | Planned. The test directory reads device credentials from a file. |
+| Use the desktop over that connection | A signed-in Mac can offer **Try Over the Internet** after a local connection fails. Tests on one Mac cover the prompt, a direct desktop with generated video, input, audio and sharing. |
+| Sign in to an account | Apple is the only sign-in option. Live Apple and off-LAN verification are pending. |
+
+## What signing in does
+
+A Mac can discover and pair with computers on the local network without
+an account. Sign in with Apple on both Macs to list active hosts across
+networks. Daylight asks for no email address or name. Apple returns a
+unique identifier for this account. The coordinator derives an account
+key from it and issues a separate 30-day session to each Mac.
+
+The Mac keeps the session in its local Keychain. The coordinator stores
+the account key and a digest of the session credential in SQLite. The
+HTTPS gateway handles these requests and sees their contents. Desktop
+streams, input, file data and clipboard contents travel directly between
+the paired Macs.
+
+Sign Out removes the account directory and internet connection option.
+Local pairings remain intact. When offline, the Mac can forget its saved
+session but the server cannot revoke it until contacted or until it expires.
+Removing Apple access in Apple Account settings does not currently revoke
+an issued Daylight session immediately.
 
 ## How the Macs find each other
 
@@ -39,7 +59,7 @@ Here’s how they fit into the proposed travel scenario.
       at home    Encrypted channel    away
 ```
 
-1. **Find the Studio.** In the debug integration, the Studio publishes its
+1. **Find the Studio.** While signed in and hosting, the Studio publishes its
    name and device ID while hosting. The MacBook checks for hosts while
    its list is active. Both refresh about every 10 seconds. When hosting
    stops, the Studio asks the directory to remove it. If the Studio loses
@@ -118,7 +138,7 @@ and local network sessions work independently of the directory.
 
 ## What the coordinator can see
 
-- **Directory.** The service knows which test credentials share an account,
+- **Directory.** The service knows which sessions share an account,
   the host’s name and device ID, and when the host checks in. Devices on
   that account receive just the names and IDs of current hosts. Only the
   publishing credential can edit a live listing. Another device on that
@@ -161,15 +181,16 @@ rejected packets, uptime and matched attempts over the last hour and day.
 A match means the coordinator received a host and a client registration
 for the same pair. The counts cannot tell the owner whether a connection
 succeeded, how long it lasted or its bitrate.
-The dashboard exposes aggregate counts only. It runs on a separate local port and requires the owner’s credentials. Signing in to Daylight will give users access to their own list of Macs only. Restarting the service clears
-the listings, wake requests, registrations and history. The test credential
-file stays on disk.
+The dashboard exposes aggregate counts only. It runs on a separate local port and requires the owner’s credentials. Signing in to Daylight grants access only to your own list of Macs. Restarting the service clears
+the listings, wake requests, registrations and history. Account sessions survive a restart when the database volume is retained.
 
 ## For operators
 
 The default setup listens only on the local machine. The directory and
 owner dashboard are disabled by default and use separate credentials.
 
+- [Configure Sign in with Apple](apple-auth.md)
+- [Deploy to Kubernetes](kubernetes.md)
 - [Run locally and configure the test directory](../README.md#run-locally)
 - [Read the wake request contract and limits](../README.md#wake-requests)
 - [Read the UDP protocol and capacity limits](../README.md#udp-rendezvous)

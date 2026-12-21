@@ -32,8 +32,19 @@ integration tests only. The two options cannot be combined.
    [device directory and wake requests](../README.md#device-directory),
    used exactly as a test device token is.
 
-The ticket is useless without the verifier, which never leaves the app.
+The app sends the verifier only to the HTTPS exchange endpoint. The browser never sees it.
 Another app that intercepts the callback URL therefore cannot redeem it.
+
+## Before enabling public sign-in
+
+Apple requires a primary App ID with the capability enabled. Its
+[web configuration guide](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple)
+also lists an existing App Store app that uses Sign in with Apple as a
+prerequisite. Registering the identifier alone does not establish eligibility.
+Check this before promising a release date. Follow the
+[Services ID procedure](https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/)
+and register the exact HTTPS domain and return URL. Keep the private key in
+the coordinator's secret store. See [Kubernetes deployment](kubernetes.md).
 
 ## API contract
 
