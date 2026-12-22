@@ -507,7 +507,13 @@ async fn delete_account(
     match deletion.await {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(StatusCode::UNAUTHORIZED)) => unauthorized(),
+        // A proxy in front may answer 503 while a deletion goes on, so say
+        // when this service means it.
+        Ok(Err(status @ StatusCode::SERVICE_UNAVAILABLE)) => {
+            (status, [("daylight-account", "kept")]).into_response()
+        }
         Ok(Err(status)) => status.into_response(),
+        // The deletion stopped without saying how far it had got.
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

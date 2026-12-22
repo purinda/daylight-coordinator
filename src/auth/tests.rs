@@ -901,6 +901,7 @@ async fn an_account_apple_did_not_revoke_stays_so_the_person_can_try_again() {
         let (nonce, code) = harness.sheet(SUBJECT).await;
         let failed = harness.delete_account(&iphone, &nonce, &code).await;
         assert_eq!(failed.status(), 503, "{status}");
+        assert_eq!(failed.headers()["daylight-account"], "kept", "{status}");
     }
     harness.apple.lock().unwrap().revocation = StatusCode::OK;
     // Apple always gives a refresh token. Without one, nothing can be revoked.
@@ -912,6 +913,7 @@ async fn an_account_apple_did_not_revoke_stays_so_the_person_can_try_again() {
     harness.issue(APP_ID, "no-refresh", Grant::Body(body.leak()));
     let failed = harness.delete_account(&iphone, &nonce, "no-refresh").await;
     assert_eq!(failed.status(), 503);
+    assert_eq!(failed.headers()["daylight-account"], "kept");
 
     assert!(harness.apple.lock().unwrap().revoked.is_empty());
     assert!(harness.is_live(&studio).await);

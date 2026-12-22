@@ -203,11 +203,12 @@ nonce and a code as for signing in, then send them to
 | 400 | The nonce or sign-in was refused, as for an exchange. Nothing changed. |
 | 401 | The session isn't valid, or the account is already gone. |
 | 403 | The person signed in with a different Apple Account. Nothing changed. |
-| 503 | Apple couldn't be asked to revoke the sign-in, or storage failed. The account remains, so try again with a new sign-in. |
+| 503 with `Daylight-Account: kept` | Apple couldn't be asked to revoke the sign-in, or storage failed. The account remains, so try again with a new sign-in. |
 
-A deletion that has started finishes even if the client disconnects. After a
-lost or unclear answer, `GET /v1/auth/session` returns 401 if the account
-was deleted.
+A deletion that has started finishes even if the client disconnects. A 502,
+a 504 or a 503 without that header says nothing about it, as a proxy in
+front can send one while the deletion goes on. After a lost or unclear
+answer, `GET /v1/auth/session` returns 401 if the account was deleted.
 
 Pairings and device permissions live on the devices and stay as they are.
 Apple's tokens from earlier sign-ins were never kept, so there is nothing
