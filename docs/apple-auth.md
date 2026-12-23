@@ -369,15 +369,15 @@ nonces, tickets, verifiers, tokens, Apple's responses or any account data.
 
 ## Current limitations
 
-- Without a stored refresh token, the coordinator cannot revoke the app's
-  authorisation with Apple and does not notice when a user stops using
-  their Apple ID with the app. Sessions stay valid until sign-out or
-  expiry. Apple's server-to-server notifications are not handled. Users
-  can stop using their Apple ID with Daylight in their Apple ID settings,
-  and sign out on each Mac to end its session at once.
-- There is no account deletion endpoint yet. Signing out of every Mac
-  deletes the account's data, and expired sessions are deleted within 10
-  minutes.
+- Only deleting the account ends the person's authorization of Daylight at
+  Apple. Signing out can't, because no refresh token is stored. The
+  coordinator also doesn't notice when someone stops using their Apple
+  Account with Daylight, because Apple's server-to-server notifications
+  are not handled. Sessions then stay valid until sign-out or expiry, so
+  sign out on each device to end them at once.
+- An account can be deleted only in the iPhone and iPad app, where `app_id` is
+  set. On Macs, signing out of every one deletes the account's data, and
+  expired sessions are deleted within 10 minutes.
 - A restart forgets unfinished sign-ins, which then fail, and all listings
   and wake requests. Hosts publish their listings again when they next
   renew them.
