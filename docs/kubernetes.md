@@ -121,8 +121,9 @@ Run the coordinator image and pinned proxy as two non-root containers
 sharing a network namespace. The script uses OpenSSL to make temporary
 test credentials, binds a random loopback port and verifies the TLS
 certificate. It checks readiness, dashboard isolation, authentication,
-Apple's return URL, cancellation, replay rejection and log redaction.
-It makes no requests to Apple. Run a real login separately before rollout.
+Apple's return URL, cancellation, replay rejection and log redaction, and
+does so with and without an `app_id`, which iPhone sign-in needs. It makes
+no requests to Apple. Run a real login separately before rollout.
 
 ```sh
 python3 tests/https_smoke.py daylight-coordinator:dev

@@ -33,12 +33,14 @@ def container(*args):
         run("docker", "rm", "-f", cid)
 
 
-def fixtures(root):
+def fixtures(root, app_id):
     apple = root / "apple"
     tls = root / "tls"
     apple.mkdir()
     tls.mkdir()
     config = json.loads((DEPLOY / "examples/apple-config.example.json").read_text())
+    if app_id:
+        config["app_id"] = app_id
     (apple / "config.json").write_text(json.dumps(config))
     run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
         "-out", apple / "AuthKey.p8")
@@ -60,7 +62,7 @@ def check(port, tls, config):
     def request(path, expected, data=None, mime="application/json"):
         conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=3, context=context)
         try:
-            conn.request("POST" if data else "GET", path, data, {"Content-Type": mime})
+            conn.request("GET" if data is None else "POST", path, data, {"Content-Type": mime})
             response = conn.getresponse()
             body = response.read()
             if response.status != expected:
@@ -100,12 +102,29 @@ def check(port, tls, config):
         response, _ = request(callback, 303, form, "application/x-www-form-urlencoded")
         if response.getheader("Location") != "app.daylight.mac://auth/apple?error=" + result:
             raise AssertionError("unexpected cancellation or replay response")
-    return challenge, state, fields["nonce"][0]
+    return challenge, state, fields["nonce"][0], *check_iphone(request, "app_id" in config)
 
 
-def smoke(root, image):
+def check_iphone(request, served):
+    """The iPhone app's sign-in, up to where the coordinator would ask Apple."""
+    start, exchange = (f"/v1/auth/apple/native/{step}" for step in ("start", "exchange"))
+    # Never given out, so it is refused before Apple is asked.
+    unknown = json.dumps({"nonce": secrets.token_hex(32), "code": "unused"})
+    if not served:
+        request(start, 404, "")
+        request(exchange, 404, unknown)
+        return ()
+    _, data = request(start, 200, "")
+    nonce = json.loads(data)["nonce"]
+    if not re.fullmatch("[a-f0-9]{64}", nonce):
+        raise AssertionError("unexpected nonce")
+    request(exchange, 400, unknown)
+    return (nonce,)
+
+
+def smoke(root, image, app_id=None):
     proxy = re.search(r"image: (\S*nginx\S+)", (BASE / "deployment.yaml").read_text())[1]
-    apple, tls, config = fixtures(root)
+    apple, tls, config = fixtures(root, app_id)
     with container("--publish", "127.0.0.1::8443",
                    "--tmpfs", "/var/lib/daylight:uid=65532,gid=65532,mode=0700",
                    "-v", f"{apple}:/etc/daylight/apple:ro", image,
@@ -120,9 +139,11 @@ def smoke(root, image):
             logs = run("docker", "logs", coordinator) + run("docker", "logs", sidecar)
             if any(value in logs for value in markers):
                 raise AssertionError("sign-in material in container logs")
-    print("Passed TLS, health, private dashboard, Apple start, cancellation, replay and log checks")
+    print("Passed TLS, health, private dashboard, Apple start, cancellation, replay and log checks",
+          "with iPhone sign-in" if app_id else "without iPhone sign-in")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as path:
-        smoke(Path(path), sys.argv[1] if len(sys.argv) > 1 else "daylight-coordinator:dev")
+    for app_id in (None, "com.example.daylight.ios"):
+        with tempfile.TemporaryDirectory() as path:
+            smoke(Path(path), sys.argv[1] if len(sys.argv) > 1 else "daylight-coordinator:dev", app_id)
