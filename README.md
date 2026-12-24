@@ -1,11 +1,12 @@
 # Daylight coordinator
 
-[How Daylight finds and connects two Macs](docs/architecture.md) explains
+[How a client device finds and connects to a Mac](docs/architecture.md) explains
 what the coordinator can see, how pairing protects access and what works today.
 
-An optional Rust rendezvous server for Daylight. It exchanges short-lived UDP
-addresses for two peers that already know each other. Once they connect, the
-peers communicate directly. The server has no desktop session keys, media
+An optional Rust server for Daylight. It lists a person's own Macs that are
+hosting, and passes short signed messages between two devices that already know
+each other, so that each learns the other's address. Once they connect, the
+devices communicate directly. The server has no desktop session keys, media
 relay, host authorisation endpoint or access to the devices’ pairing stores.
 
 ## Run locally
@@ -24,7 +25,7 @@ a second line such as `discovery=127.0.0.1:47992`.
 
 | Interface | Default address | Activation |
 | --- | --- | --- |
-| UDP rendezvous | `127.0.0.1:47990` | Always on. Override with `--bind IPv4:port`. |
+| [UDP rendezvous](#udp-rendezvous) | `127.0.0.1:47990` | Always on, for earlier builds of the app. Override with `--bind IPv4:port`. |
 | [Owner dashboard](docs/dashboard.md) | `127.0.0.1:47991` | Set `DAYLIGHT_ADMIN_TOKEN` to an independent 64-digit hexadecimal secret. Override the address with `--admin IPv4:port`. |
 | Device directory | `127.0.0.1:47992` | Supply `--apple-config PATH` or, for tests, `--accounts PATH`. Override the address with `--discovery IPv4:port`. |
 
@@ -58,7 +59,8 @@ Each entry requires exactly `token` (64 lowercase hex digits) and `account`
 duplicate tokens, reuse of the admin secret, invalid records, more than
 4,096 devices or files over 1 MiB. Restart after editing the file. In memory,
 the directory stores token digests and local account and owner numbers. It
-also holds each [wake request](#wake-requests) for at most 30 seconds.
+also holds each [connection request](#connection-requests) and its answer for
+at most 30 seconds.
 
 Every request uses `Authorization: Bearer <device-token>`. The server derives
 the account from the token. No query, URL or body field can select an account.
@@ -87,17 +89,25 @@ A listing is a discovery hint. A matching account, name or UUID never grants
 remote access or authenticates the peer. Clients must check their existing
 local pairing and device permissions independently.
 
-### Wake requests
+### Connection requests
 
-A device can ask a host listed on its account to start a rendezvous. The
-directory holds the request in memory for the device that publishes the
-listing. It never interprets the payload, and queuing a request grants
-nothing. The host must verify each request against its own pairing records.
+A device can ask a host listed on its account to meet it, and the host can
+answer. The directory holds both in memory. It never interprets either
+payload, and relaying one grants nothing. Each device must verify what it
+receives against its own pairing records.
+
+In Daylight the request is the client's signed invitation and the answer is
+the host's signed acceptance. Each carries the sender's public address, which
+the device learned from a public STUN server, and the fingerprint of its
+certificate for this attempt. The Daylight repository documents both formats
+beside `DirectInvitation`.
 
 | Method | Path | Behaviour |
 | --- | --- | --- |
 | POST | `/v1/hosts/{id}/requests` | Send `{"request":"<base64>"}` as JSON. Queues the payload and returns 202 with `{"id":"<request-id>","expires_in":30}`. |
 | GET | `/v1/hosts/{id}/requests?wait=25&cursor=<cursor>` | Publisher only. Returns `{"requests":[{"id":"<request-id>","request":"<base64>"}],"cursor":"<cursor>"}`. The cursor is optional. |
+| PUT | `/v1/hosts/{id}/requests/{request-id}/answer` | Publisher only. Send `{"answer":"<base64>"}` as JSON. Keeps the answer for the request's sender and returns 204. |
+| GET | `/v1/hosts/{id}/requests/{request-id}/answer?wait=25` | Sender only. Returns `{"answer":"<base64>"}`, or 204 if there is none yet. |
 | DELETE | `/v1/hosts/{id}/requests/{request-id}` | Withdraws the caller's own request. Every other withdrawal also returns 204. |
 
 **Sending.** Payloads are 1 to 512 bytes in padded standard base64. A
@@ -123,8 +133,20 @@ returns the batch, which may be empty. Each listing has one waiting poll.
 A newer poll answers the older one with 409. Withdrawing the listing, or
 letting it expire, answers it with 404.
 
-**Withdrawing.** Withdrawal stops further delivery. A host that already
-collected the request keeps its copy. Unknown or expired requests, and other
+**Answering.** The publisher can answer a request once it has collected it.
+Answers have the same size and encoding as requests. The first one stands.
+Sending the same answer again also returns 204, and a different one returns
+409. Another device on the account receives 403. A request that is unknown, not
+yet collected, withdrawn or expired returns 404.
+
+**Waiting for the answer.** Only the device that sent the request can read its
+answer, as often as it likes until the request expires. `wait` works as above.
+Each request has one waiting poll, and a newer one answers the older one with
+409. A request that expires or is withdrawn, or whose listing ends, answers the
+poll with 404 at once. So does a request that the caller didn't send.
+
+**Withdrawing.** Withdrawal stops further delivery and discards any answer. A
+host that already collected the request keeps its copy. Unknown or expired requests, and other
 devices' requests, also return 204, so the answer reveals nothing about them.
 
 **Limits.** Each device can hold 8 requests per listing. Each listing can
@@ -134,15 +156,22 @@ until they expire. A device over its allowance receives 429 with
 listing and process limits return 429 with `Retry-After: 30`, which reveals
 nothing about whose requests fill them. At most 256 polls wait at once
 across the process. A poll that would wait beyond that receives 429 with
-`Retry-After: 5`. Pending requests are still returned immediately.
+`Retry-After: 5`. Pending requests are still returned immediately. Polls for
+answers have a separate limit of 256, and 4 for each device, with the same
+reply. An answer that is already there is still returned.
 
 Invalid IDs, payloads, query fields and cursors return 400. Malformed JSON
 returns 400, unknown, missing or mistyped fields return 422, a missing JSON
 content type returns 415, and bodies over 1 KiB return 413. Responses
-contain only request IDs, payloads, cursors and lifetimes. They never
+contain only request IDs, payloads, answers, cursors and lifetimes. They never
 identify the sender, the account or a credential. Request IDs are random.
 
 ## UDP rendezvous
+
+Current versions of the app don't use this. They ask a public STUN server for
+their addresses and swap them as [connection requests](#connection-requests),
+so they reach the coordinator over HTTPS only. The listener stays for earlier
+builds and can go once none are left.
 
 1. A peer sends a probe from the UDP socket it will use for direct traffic.
    The coordinator echoes the observed endpoint and a cookie to that socket.
@@ -191,22 +220,24 @@ across 4,096 fixed buckets. Sources sharing a bucket also share its budget.
 
 ### Privacy and limits
 
-UDP discovery is visible to the network and the coordinator. Both can see
-endpoints, opaque identifiers, signed connection metadata and timing.
-Cookies prove address reachability only. An observer or a dishonest
-coordinator could disrupt matching or supply false hints. Device keys and
-local trust decisions must remain outside the coordinator.
+Connection requests and answers are signed but not encrypted. The coordinator
+and its HTTPS proxy can see the two devices' addresses, opaque identifiers and
+timing. UDP discovery is also visible to the network. Cookies prove address
+reachability only. An observer or a dishonest coordinator could disrupt
+matching or supply false hints. Device keys and local trust decisions must
+remain outside the coordinator.
 
-All leases, wake requests and counters are in memory. The program logs its
-own listening addresses on startup. It does not log incoming addresses,
-tokens, claims, names, identifiers or wake requests. The admin API reports
-aggregate registrations, active pairs, rejected packets, uptime and counts
-of matched attempts in 60 minute and 24 hour buckets, oldest first. Retries
-of a recently matched pair of session IDs do not increase that count. Direct
+All leases, connection requests, answers and counters are in memory. The
+program logs its own listening addresses on startup. It does not log incoming
+addresses, tokens, claims, names, identifiers, requests or answers. The admin
+API reports aggregate registrations, active pairs, rejected packets, uptime and
+counts of matched attempts in 60 minute and 24 hour buckets, oldest first. An
+answered request counts as one matched attempt. Retries do not increase that
+count. Direct
 session traffic bypasses the server, so the counters cannot confirm a
 successful connection, a live stream or its bandwidth. The admin API has no
-access to the device directory or its wake requests. A restart clears the
-history and any queued wake requests.
+access to the device directory beyond these counts. A restart clears the
+history and any queued requests.
 
 ## Checks
 
@@ -227,5 +258,5 @@ DYLD_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRA
 
 Tests use synthetic claims, test credentials and ephemeral loopback listeners.
 They exercise the protocol, lease expiry, throttling, account isolation,
-owner-only access, wake request delivery, acknowledgement and limits, long
+owner-only access, connection request delivery, acknowledgement and limits, long
 polls and shutdown. They do not test a public network or NAT.

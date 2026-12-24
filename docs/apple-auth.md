@@ -30,7 +30,7 @@ integration tests only. The two options cannot be combined.
 4. The app sends the ticket and its verifier to
    `POST /v1/auth/apple/exchange` and receives a session token.
 5. The session token is a bearer credential for the
-   [device directory and wake requests](../README.md#device-directory),
+   [device directory and connection requests](../README.md#device-directory),
    used exactly as a test device token is.
 
 The app sends the verifier only to the HTTPS exchange endpoint. The browser never sees it.
@@ -173,15 +173,15 @@ returns 503, the session has not ended, so retry.
 Signing out, or a session ending to make room as described under limits,
 also
 
-- withdraws every listing the session published, with the wake requests
+- withdraws every listing the session published, with the connection requests
   queued for it and any waiting poll, which receives 404,
-- withdraws every wake request the session sent to other listings, and
+- withdraws every connection request the session sent to other listings, and
 - stops a request from that session that is already in progress from
-  publishing a listing or sending a wake request.
+  publishing a listing or sending a connection request.
 
 An expired session stops authenticating at its expiry time. Its listings
-lapse within 30 seconds because it can no longer renew them, and wake
-requests it sent expire within 30 seconds.
+lapse within 30 seconds because it can no longer renew them, and
+connection requests it sent expire within 30 seconds.
 
 ### Delete the account
 
@@ -195,7 +195,7 @@ nonce and a code as for signing in, then send them to
 3. revokes the sign-in's refresh token at Apple, which ends the person's
    authorization of Daylight there, and
 4. deletes the account and every session on it. Each session's listings and
-   wake requests are withdrawn as they are on signing out.
+   connection requests are withdrawn as they are on signing out.
 
 | Status | Meaning |
 | --- | --- |
@@ -379,7 +379,7 @@ nonces, tickets, verifiers, tokens, Apple's responses or any account data.
   set. On Macs, signing out of every one deletes the account's data, and
   expired sessions are deleted within 10 minutes.
 - A restart forgets unfinished sign-ins, which then fail, and all listings
-  and wake requests. Hosts publish their listings again when they next
+  and connection requests. Hosts publish their listings again when they next
   renew them.
 - One replica serves all sessions.
 - If Apple starts using a new signing key within 30 seconds of the

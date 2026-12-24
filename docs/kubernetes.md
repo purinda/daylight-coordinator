@@ -11,7 +11,7 @@ One pod in the `daylight` namespace runs two containers.
 
 | Container | Listens on | Purpose |
 | --- | --- | --- |
-| `coordinator` | UDP `0.0.0.0:47990` | Rendezvous. Published by the `daylight-rendezvous` UDP load balancer. |
+| `coordinator` | UDP `0.0.0.0:47990` | Rendezvous for [earlier builds of the app](../README.md#udp-rendezvous). Published by the `daylight-rendezvous` UDP load balancer. |
 | | TCP `127.0.0.1:47992` | Device directory and Apple sign-in. Loopback only. |
 | | TCP `127.0.0.1:47991` | Owner dashboard. Off unless the `daylight-admin` Secret exists. Never published. |
 | `tls-proxy` | TCP `8443` (TLS) | nginx. Published as port 443 by the `daylight-api` load balancer. Forwards `/v1/health`, `/v1/hosts`, `/v1/hosts/*` and `/v1/auth/*` to `127.0.0.1:47992`. Every other path returns 404. |
@@ -23,7 +23,7 @@ coordinator runs with these arguments.
 --bind 0.0.0.0:47990 --discovery 127.0.0.1:47992 --apple-config /etc/daylight/apple/config.json
 ```
 
-Leases, cookies and wake requests live in process memory. The Deployment
+Leases, cookies, connection requests and their answers live in process memory. The Deployment
 therefore runs exactly one replica with the `Recreate` strategy. Never
 scale it up. A restart or upgrade clears that state and devices register
 again within about 30 seconds. Sign-in sessions survive because SQLite
@@ -157,9 +157,13 @@ sudo microk8s enable dns hostpath-storage metallb:203.0.113.10-203.0.113.10
 ### MicroK8s behind an HTTPS gateway
 
 For a private cluster, reserve an address in the MetalLB pool outside DHCP.
-Forward **UDP 47990** from the public IPv4 address directly to the same port
-on that address. Preserve the public source IP and port of both Macs.
-The IP in the app is public even if the HTTPS domain uses a web proxy.
+Current versions of the app reach the coordinator over HTTPS only, so they need
+no forwarded UDP port and never learn the cluster's public IPv4 address.
+
+Earlier builds also use UDP. For those, forward **UDP 47990** from the public
+IPv4 address directly to the same port on the reserved address. Preserve the
+public source IP and port of both Macs. That address is written into those
+builds, so it is public even if the HTTPS domain uses a web proxy.
 
 For HTTPS, route the public name through the gateway. It must verify the
 pod certificate and hostname using SNI. Allow at least 35 seconds for
@@ -187,8 +191,9 @@ kubelet uses it without mounting the credentials into either container.
 
 Use the rendered manifests for this topology in place of the default
 overlay in the deployment steps below. Check DNS and the TLS chain from
-outside the LAN. Check the UDP service from the LAN, then test the router
-from an independent network using the direct public IPv4 address.
+outside the LAN. If you still serve earlier builds, check the UDP service from
+the LAN, then test the router from an independent network using the direct
+public IPv4 address.
 
 ```sh
 python3 tests/udp_smoke.py "$METALLB_IP" --expect-ip "$CLIENT_LAN_IP"
@@ -208,7 +213,7 @@ Create `A` records with a TTL of about 300 seconds.
 | Name | Points to |
 | --- | --- |
 | `connect.example.com` | The `daylight-api` address |
-| Rendezvous name configured in the app, if it uses one | The `daylight-rendezvous` address |
+| Rendezvous name configured in an earlier build of the app, if it uses one | The `daylight-rendezvous` address |
 
 Do not publish `AAAA` records. The coordinator does not serve IPv6, and
 clients that prefer IPv6 would fail. If you use CAA records, allow your

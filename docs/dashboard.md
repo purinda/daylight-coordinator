@@ -67,16 +67,18 @@ The dashboard refreshes every five seconds while visible. If a request fails,
 the dashboard clears stale numbers. Choose **Retry** once the service is
 available again.
 
-- **Registrations** counts currently valid host and client entries seen in
-  the past 30 seconds. A device can have more than one registration.
-- **Matched pairs** counts pairs with both registrations active. The
+- **Registrations** counts devices trying to connect in the past 30 seconds.
+  A connection request registers the client, and the host's answer registers
+  the host. Earlier builds of the app register over UDP and count the same way.
+  A device can have more than one registration.
+- **Matched pairs** counts attempts with both sides registered. The
   coordinator cannot observe whether the devices established a direct stream.
 - **Rejected packets** and **Uptime** are totals since this process started.
-- **Matched connection attempts** counts new session matches. Repeated polls
-  for the same active match contribute once. The last hour shows 60 minute
+- **Matched connection attempts** counts attempts whose two devices were given
+  each other's address. Repeated polls for the same attempt contribute once. The last hour shows 60 minute
   buckets and the last 24 hours shows 24 hour buckets. Both include the
   current partial bucket. Times use the browser’s local time zone.
 
 The statistics API provides only aggregate counts, uptime and the server
 timestamp. Neither the dashboard nor its API returns addresses, device
-identifiers, certificates, wake requests or individual connection records.
+identifiers, certificates, connection requests or individual connection records.
