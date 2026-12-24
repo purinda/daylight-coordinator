@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -84,6 +85,10 @@ def check(port, tls, config):
     request("/", 404)
     request("/admin", 404)
     request("/v1/hosts", 401)
+    # Reaches the coordinator, which asks for a session. The proxy alone says 404.
+    listing = f"/v1/hosts/{uuid.uuid4()}/requests"
+    for path in (f"{listing}?wait=0", f"{listing}/{uuid.uuid4()}/answer?wait=0"):
+        request(path, 401)
     request("/v1/auth/session", 401)
     challenge = secrets.token_hex(32)
     _, data = request("/v1/auth/apple/start", 200, json.dumps({"challenge": challenge}))
