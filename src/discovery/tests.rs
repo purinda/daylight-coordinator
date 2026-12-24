@@ -414,3 +414,158 @@ fn process_limits_bound_held_requests_and_waiting_polls() {
         Ok(accepted)
     );
 }
+
+fn heard(heard: Result<Heard, Refusal>) -> Option<String> {
+    match heard.unwrap() {
+        Heard::Answer(reply) => Some(reply.answer),
+        Heard::Nothing => None,
+        Heard::Wait(_) => panic!("expected an answer or nothing"),
+    }
+}
+
+/// A directory where OWNER published host 1 and collected PEER's request 7.
+fn asked(now: Instant) -> (Directory, Uuid, Uuid) {
+    let (host, request) = (Uuid::from_u128(1), Uuid::from_u128(7));
+    let mut directory = Directory::default();
+    directory.publish(OWNER, host, "Mac".into(), now).unwrap();
+    directory
+        .submit(PEER, host, payload(1), request, now)
+        .unwrap();
+    batch(directory.collect(OWNER, host, None, now, false));
+    (directory, host, request)
+}
+
+#[test]
+fn only_the_publisher_answers_and_only_the_sender_hears() {
+    let now = Instant::now();
+    let (mut directory, host, request) = asked(now);
+    for (caller, status) in [
+        (PEER, StatusCode::FORBIDDEN),
+        (OTHER, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            directory.answer(caller, host, request, payload(9), now),
+            Err(status)
+        );
+    }
+    assert_eq!(heard(directory.hear(PEER, host, request, now, false)), None);
+    let Heard::Wait(mut poll) = directory.hear(PEER, host, request, now, true).unwrap() else {
+        panic!("expected to wait");
+    };
+    let answered = |directory: &mut Directory, byte| {
+        directory.answer(OWNER, host, request, payload(byte), now)
+    };
+    assert_eq!(answered(&mut directory, 9), Ok(()));
+    assert_eq!(poll.try_recv(), Ok(Wake::Arrived));
+    assert_eq!(answered(&mut directory, 9), Ok(()));
+    assert_eq!(answered(&mut directory, 8), Err(StatusCode::CONFLICT));
+    assert_eq!(directory.answered, 1);
+
+    let expected = Some(STANDARD.encode(payload(9)));
+    assert_eq!(
+        heard(directory.hear(PEER, host, request, now, true)),
+        expected
+    );
+    // The publisher, and a device on another account, learn nothing.
+    for caller in [OWNER, OTHER] {
+        let refused = directory.hear(caller, host, request, now, true).err();
+        assert_eq!(refused, Some(StatusCode::NOT_FOUND.into()));
+    }
+    let activity = directory.activity();
+    assert_eq!((activity.requests, activity.answered), (1, 1));
+}
+
+#[test]
+fn a_poll_for_an_answer_ends_with_its_request() {
+    let now = Instant::now();
+    let ended = |end: fn(&mut Directory, Uuid, Uuid, Instant)| {
+        let (mut directory, host, request) = asked(now);
+        let Heard::Wait(mut poll) = directory.hear(PEER, host, request, now, true).unwrap() else {
+            panic!("expected to wait");
+        };
+        end(&mut directory, host, request, now);
+        assert_eq!(
+            poll.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        let later = directory.hear(PEER, host, request, now, true).err();
+        assert_eq!(later, Some(StatusCode::NOT_FOUND.into()));
+    };
+    ended(|directory, host, request, now| directory.cancel(PEER, host, request, now));
+    ended(|directory, host, _, now| directory.remove(OWNER, host, now).unwrap());
+    ended(|directory, _, _, now| directory.expire(now + LEASE));
+    ended(|directory, _, _, now| directory.revoke(OWNER.owner, now));
+    ended(|directory, _, _, now| directory.revoke(PEER.owner, now));
+}
+
+#[test]
+fn a_revoked_publisher_cannot_answer() {
+    let now = Instant::now();
+    let (mut directory, host, request) = asked(now);
+    directory.revoke(OWNER.owner, now);
+    assert_eq!(
+        directory.answer(OWNER, host, request, payload(9), now),
+        Err(StatusCode::UNAUTHORIZED)
+    );
+}
+
+#[test]
+fn polls_for_answers_are_limited_apart_from_polls_for_requests() {
+    let now = Instant::now();
+    let host = Uuid::from_u128(1);
+    let mut directory = Directory::default();
+    let mut polls = Vec::new();
+    let mut next = 0;
+    let mut hear = |directory: &mut Directory, account: usize, owner: usize| {
+        next += 1;
+        let (caller, id) = (Device { account, owner }, Uuid::from_u128(100 + next));
+        let sent = next.to_be_bytes().into();
+        directory.submit(caller, host, sent, id, now).unwrap();
+        (id, directory.hear(caller, host, id, now, true))
+    };
+    let publisher = |account| Device {
+        account,
+        owner: 10_000 + account,
+    };
+    for account in 0..MAX_LISTENING / 16 {
+        let mac = publisher(account);
+        directory.publish(mac, host, "Mac".into(), now).unwrap();
+        for owner in 0..4 {
+            for _ in 0..LISTENING_PER_DEVICE {
+                let (id, heard) = hear(&mut directory, account, 4 * account + owner);
+                let Ok(Heard::Wait(poll)) = heard else {
+                    panic!("expected to wait");
+                };
+                polls.push((account, 4 * account + owner, id, poll));
+            }
+        }
+    }
+    assert_eq!(polls.len(), MAX_LISTENING);
+    let busy = Some(Refusal::busy(WAITING_RETRY));
+    directory
+        .publish(publisher(900), host, "Mac".into(), now)
+        .unwrap();
+    assert_eq!(hear(&mut directory, 900, 900).1.err(), busy);
+    // A newer poll for the same answer takes the older one's place.
+    let (account, owner, id, _) = polls.pop().unwrap();
+    let caller = Device { account, owner };
+    let again = directory.hear(caller, host, id, now, true);
+    assert!(matches!(again, Ok(Heard::Wait(_))));
+    // Hosts still wait for requests.
+    let collected = directory.collect(publisher(901), host, None, now, true);
+    assert_eq!(collected.err(), Some(StatusCode::NOT_FOUND.into()));
+    directory
+        .publish(publisher(901), host, "Mac".into(), now)
+        .unwrap();
+    waiter(directory.collect(publisher(901), host, None, now, true));
+
+    // One device has a few places, whatever room is left.
+    polls.truncate(LISTENING_PER_DEVICE);
+    let (account, owner, ..) = polls[0];
+    assert_eq!(hear(&mut directory, account, owner).1.err(), busy);
+    polls.pop();
+    assert!(matches!(
+        hear(&mut directory, account, owner).1,
+        Ok(Heard::Wait(_))
+    ));
+}

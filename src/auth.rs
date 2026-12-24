@@ -177,6 +177,10 @@ impl Auth {
             .layer(middleware::map_response(protect))
     }
 
+    pub fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+
     /// Expires listings, unfinished sign-ins and, now and then, sessions.
     pub fn tick(&self) {
         let now = Instant::now();

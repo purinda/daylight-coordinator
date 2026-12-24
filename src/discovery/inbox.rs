@@ -1,6 +1,7 @@
-//! Wake requests waiting for one host listing. The directory keeps each
-//! payload as opaque bytes and never interprets it. Only the host can verify
-//! a request, against its own pairing records, so queuing one grants nothing.
+//! Wake requests waiting for one host listing, and the host's answers to
+//! them. The directory keeps each payload as opaque bytes and never interprets
+//! it. Only the two devices can verify a request or an answer, against their
+//! own pairing records, so relaying one grants nothing.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use std::{
@@ -33,14 +34,46 @@ struct Request {
     /// expires so that a retry still gets the original id, but never
     /// delivered again.
     settled: bool,
+    /// Its sender gave up, so nobody may answer it or read an answer.
+    withdrawn: bool,
+    /// The host's first answer. Kept until the request expires, so that a
+    /// sender whose poll was cut off can read it again.
+    answer: Option<Box<[u8]>>,
+    /// The sender's poll for the answer.
+    listener: Option<oneshot::Sender<Wake>>,
+}
+
+impl Request {
+    fn listened(&self) -> bool {
+        self.listener.as_ref().is_some_and(|poll| !poll.is_closed())
+    }
 }
 
 /// Why a waiting poll should look again.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wake {
     Arrived,
-    /// A newer poll for the same listing took over.
+    /// A newer poll for the same listing or answer took over.
     Replaced,
+}
+
+/// What became of a host's answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answered {
+    First,
+    /// The answer already kept, sent again.
+    Repeated,
+    /// Another answer is already kept. It stands.
+    Conflicting,
+    /// No request that the host collected and its sender still wants.
+    Unknown,
+}
+
+/// Requests that could still lead to a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub requests: usize,
+    pub answered: usize,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -173,6 +206,9 @@ impl Inbox {
             expires: now + LIFETIME,
             delivered: false,
             settled: false,
+            withdrawn: false,
+            answer: None,
+            listener: None,
         });
         if let Some(waiter) = self.waiter.take() {
             let _ = waiter.send(Wake::Arrived);
@@ -180,8 +216,8 @@ impl Inbox {
         Receipt::new(id, LIFETIME)
     }
 
-    /// Stops further delivery of `sender`'s own request. Anything else is
-    /// left alone.
+    /// Stops further delivery of `sender`'s own request, and forgets any
+    /// answer to it. Anything else is left alone.
     pub fn withdraw(&mut self, sender: usize, id: Uuid) {
         if let Some(request) = self
             .requests
@@ -189,6 +225,73 @@ impl Inbox {
             .find(|request| request.id == id && request.sender == sender)
         {
             request.settled = true;
+            request.withdrawn = true;
+            request.answer = None;
+            request.listener = None;
+        }
+    }
+
+    /// Keeps the host's answer to a request it collected, and wakes the
+    /// sender's waiting poll. The first answer stands, so a request leads to
+    /// at most one meeting.
+    pub fn answer(&mut self, id: Uuid, payload: Box<[u8]>) -> Answered {
+        let Some(request) = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.delivered && !request.withdrawn)
+        else {
+            return Answered::Unknown;
+        };
+        match &request.answer {
+            Some(first) if *first == payload => Answered::Repeated,
+            Some(_) => Answered::Conflicting,
+            None => {
+                request.answer = Some(payload);
+                if let Some(listener) = request.listener.take() {
+                    let _ = listener.send(Wake::Arrived);
+                }
+                Answered::First
+            }
+        }
+    }
+
+    /// The answer so far to `sender`'s own request, or nothing if it has no
+    /// such request here: it expired, was withdrawn or is someone else's.
+    pub fn heard(&self, sender: usize, id: Uuid) -> Option<Option<&[u8]>> {
+        self.requests
+            .iter()
+            .find(|request| request.id == id && request.sender == sender && !request.withdrawn)
+            .map(|request| request.answer.as_deref())
+    }
+
+    /// Registers the one poll that waits for the answer to `sender`'s own
+    /// request. A poll already waiting for it is told it has been replaced.
+    pub fn listen(&mut self, sender: usize, id: Uuid) -> Option<oneshot::Receiver<Wake>> {
+        let request = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.sender == sender && !request.withdrawn)?;
+        let (poll, receiver) = oneshot::channel();
+        if let Some(previous) = request.listener.replace(poll) {
+            let _ = previous.send(Wake::Replaced);
+        }
+        Some(receiver)
+    }
+
+    /// The requests whose senders are waiting for an answer now, with those
+    /// senders. A poll that ended or disconnected no longer counts.
+    pub fn listeners(&self) -> impl Iterator<Item = (Uuid, usize)> {
+        self.requests
+            .iter()
+            .filter(|request| request.listened())
+            .map(|request| (request.id, request.sender))
+    }
+
+    pub fn activity(&self) -> Activity {
+        let live = self.requests.iter().filter(|request| !request.withdrawn);
+        Activity {
+            requests: live.clone().count(),
+            answered: live.filter(|request| request.answer.is_some()).count(),
         }
     }
 

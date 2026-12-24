@@ -263,3 +263,96 @@ fn whole_seconds_round_up_to_at_least_one() {
         assert_eq!(whole_seconds(duration), expected, "{duration:?}");
     }
 }
+
+/// An inbox whose host collected request 1 from sender 1.
+fn collected(now: Instant) -> Inbox {
+    let mut inbox = Inbox::new(EPOCH);
+    inbox.push(id(1), 1, payload(1), now);
+    let batch = inbox.batch();
+    inbox.acknowledge(cursor(&batch));
+    inbox
+}
+
+#[test]
+fn the_first_answer_stands_until_its_request_expires() {
+    let now = Instant::now();
+    let mut inbox = collected(now);
+    assert_eq!(inbox.heard(1, id(1)), Some(None));
+    assert_eq!(inbox.answer(id(1), payload(7)), Answered::First);
+    assert_eq!(inbox.answer(id(1), payload(7)), Answered::Repeated);
+    assert_eq!(inbox.answer(id(1), payload(8)), Answered::Conflicting);
+    // A sender whose poll was cut off reads the same answer again.
+    for _ in 0..2 {
+        assert_eq!(inbox.heard(1, id(1)), Some(Some(&*payload(7))));
+    }
+    inbox.expire(now + LIFETIME);
+    assert_eq!(inbox.heard(1, id(1)), None);
+    assert_eq!(inbox.answer(id(1), payload(7)), Answered::Unknown);
+}
+
+#[test]
+fn only_a_collected_request_that_its_sender_still_wants_can_be_answered() {
+    let now = Instant::now();
+    let mut inbox = collected(now);
+    inbox.push(id(2), 1, payload(2), now);
+    // The host has not been given request 2, nor any request 3.
+    assert_eq!(inbox.answer(id(2), payload(7)), Answered::Unknown);
+    assert_eq!(inbox.answer(id(3), payload(7)), Answered::Unknown);
+
+    let mut poll = inbox.listen(1, id(1)).unwrap();
+    // Another device can neither withdraw it nor end its poll.
+    inbox.withdraw(2, id(1));
+    assert_eq!(poll.try_recv(), Err(TryRecvError::Empty));
+    inbox.withdraw(1, id(1));
+    assert_eq!(poll.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(inbox.answer(id(1), payload(7)), Answered::Unknown);
+    assert_eq!(inbox.heard(1, id(1)), None);
+    assert!(inbox.listen(1, id(1)).is_none());
+
+    // Withdrawing after the answer forgets that too.
+    let mut inbox = collected(now);
+    assert_eq!(inbox.answer(id(1), payload(7)), Answered::First);
+    inbox.withdraw(1, id(1));
+    assert_eq!(inbox.heard(1, id(1)), None);
+}
+
+#[test]
+fn an_answer_wakes_only_its_senders_newest_poll() {
+    let now = Instant::now();
+    let mut inbox = collected(now);
+    assert!(inbox.listen(2, id(1)).is_none());
+    assert_eq!(inbox.heard(2, id(1)), None);
+    let mut first = inbox.listen(1, id(1)).unwrap();
+    let mut second = inbox.listen(1, id(1)).unwrap();
+    assert_eq!(first.try_recv(), Ok(Wake::Replaced));
+    assert_eq!(inbox.listeners().collect::<Vec<_>>(), [(id(1), 1)]);
+    inbox.answer(id(1), payload(7));
+    assert_eq!(second.try_recv(), Ok(Wake::Arrived));
+    assert_eq!(inbox.listeners().count(), 0);
+
+    // A poll that ended or disconnected stops counting at once, and one
+    // whose sender is forgotten ends.
+    let mut inbox = collected(now);
+    drop(inbox.listen(1, id(1)));
+    assert_eq!(inbox.listeners().count(), 0);
+    let mut last = inbox.listen(1, id(1)).unwrap();
+    inbox.forget(1);
+    assert_eq!(last.try_recv(), Err(TryRecvError::Closed));
+}
+
+#[test]
+fn activity_counts_requests_their_senders_still_want() {
+    let now = Instant::now();
+    let mut inbox = collected(now);
+    inbox.push(id(2), 1, payload(2), now);
+    inbox.push(id(3), 2, payload(3), now);
+    inbox.answer(id(1), payload(7));
+    inbox.withdraw(2, id(3));
+    let expected = Activity {
+        requests: 2,
+        answered: 1,
+    };
+    assert_eq!(inbox.activity(), expected);
+    inbox.expire(now + LIFETIME);
+    assert_eq!(inbox.activity(), Activity::default());
+}

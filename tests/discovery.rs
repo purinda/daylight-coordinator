@@ -505,6 +505,145 @@ fn each_device_has_a_limited_number_of_requests_for_a_listing() {
 }
 
 #[cfg(unix)]
+fn answer(address: SocketAddr, token: &str, id: &str, payload: &[u8]) -> u16 {
+    let path = format!("{}/{id}/answer", requests());
+    let body = json!({"answer": STANDARD.encode(payload)}).to_string();
+    request(address, "PUT", &path, token, &body).0
+}
+
+fn hear(address: SocketAddr, token: &str, id: &str, query: &str) -> TcpStream {
+    let path = format!("{}/{id}/answer{query}", requests());
+    send(address, "GET", &path, token, "")
+}
+
+#[test]
+fn an_answer_reaches_only_the_waiting_sender_and_counts_for_the_owner() {
+    let (_server, discovery, admin) = start();
+    publish(discovery, "b");
+    let sent = wake(discovery, "c", b"request").json();
+    let id = sent["id"].as_str().unwrap();
+    let nothing = receive(hear(discovery, "c", id, "?wait=0"), TIMEOUT);
+    assert_eq!((nothing.status, nothing.body.as_str()), (204, ""));
+
+    let started = Instant::now();
+    let waiting = hear(discovery, "c", id, "?wait=25");
+    thread::sleep(SETTLE);
+    // The host answers only what it collected.
+    let payload: Vec<u8> = (0..356u32).map(|n| (n * 5) as u8).collect();
+    assert_eq!(answer(discovery, "b", id, &payload), 404);
+    assert_eq!(poll(discovery, "b", "wait=0").status, 200);
+    assert_eq!(answer(discovery, "c", id, &payload), 403);
+    assert_eq!(answer(discovery, "d", id, &payload), 404);
+    assert_eq!(answer(discovery, "b", id, &payload), 204);
+    let heard = receive(waiting, TIMEOUT);
+    assert_eq!(heard.status, 200);
+    assert_eq!(heard.header("content-type"), Some("application/json"));
+    assert_eq!(heard.header("cache-control"), Some("no-store"));
+    assert_eq!(heard.json(), json!({"answer": STANDARD.encode(&payload)}));
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // A retry changes nothing, and another answer is refused.
+    assert_eq!(answer(discovery, "b", id, &payload), 204);
+    assert_eq!(answer(discovery, "b", id, b"other"), 409);
+    let again = receive(hear(discovery, "c", id, "?wait=0"), TIMEOUT);
+    assert_eq!(again.json(), heard.json());
+    for token in ["b", "d", "e"] {
+        let reply = receive(hear(discovery, token, id, "?wait=25"), TIMEOUT);
+        assert_eq!(reply.status, 404);
+    }
+
+    let credentials = STANDARD.encode(format!("owner:{}", "a".repeat(64)));
+    let stats = receive(
+        raw(
+            admin,
+            &format!(
+                "GET /api/stats HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Basic {credentials}\r\nConnection: close\r\n\r\n"
+            ),
+        ),
+        TIMEOUT,
+    )
+    .json();
+    assert_eq!(stats["active_registrations"], 2);
+    assert_eq!(stats["active_pairs"], 1);
+    let hour = stats["matches_last_hour"].as_array().unwrap();
+    assert_eq!(hour.iter().filter_map(Value::as_u64).sum::<u64>(), 1);
+}
+
+#[test]
+fn a_poll_for_an_answer_ends_when_replaced_withdrawn_or_out_of_time() {
+    let (_server, discovery, _) = start();
+    publish(discovery, "b");
+    let sent = wake(discovery, "c", b"request").json();
+    let id = sent["id"].as_str().unwrap();
+    let older = hear(discovery, "c", id, "?wait=25");
+    thread::sleep(SETTLE);
+    let newer = hear(discovery, "c", id, "?wait=25");
+    assert_eq!(receive(older, TIMEOUT).status, 409);
+    assert_eq!(withdraw(discovery, "c", id), 204);
+    assert_eq!(receive(newer, TIMEOUT).status, 404);
+
+    let sent = wake(discovery, "c", b"another").json();
+    let id = sent["id"].as_str().unwrap();
+    let started = Instant::now();
+    let idle = receive(hear(discovery, "c", id, "?wait=1"), TIMEOUT);
+    assert_eq!(idle.status, 204);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+#[test]
+fn answers_refuse_malformed_input_and_unknown_credentials() {
+    let (_server, discovery, _) = start();
+    publish(discovery, "b");
+    let sent = wake(discovery, "c", b"request").json();
+    let id = sent["id"].as_str().unwrap();
+    assert_eq!(poll(discovery, "b", "wait=0").status, 200);
+    let path = format!("{}/{id}/answer", requests());
+    for (body, status) in [
+        (json!({"answer": ""}).to_string(), 400),
+        (json!({"answer": "x"}).to_string(), 400),
+        (json!({"answer": "aGk"}).to_string(), 400),
+        (
+            json!({"answer": STANDARD.encode([1; 513])}).to_string(),
+            400,
+        ),
+        (json!({"answer": 1}).to_string(), 422),
+        (json!({"request": "aGk="}).to_string(), 422),
+        (json!({"answer": "aGk=", "host": ID}).to_string(), 422),
+        ("{".to_owned(), 400),
+        ("x".repeat(1025), 413),
+    ] {
+        assert_eq!(
+            request(discovery, "PUT", &path, "b", &body).0,
+            status,
+            "{body}"
+        );
+    }
+    for query in [
+        "",
+        "?wait=26",
+        "?wait=-1",
+        "?wait=0&wait=0",
+        "?wait=0&x=1",
+        "?wait=0&cursor=00000000000000000000000000000000",
+    ] {
+        let reply = receive(hear(discovery, "c", id, query), TIMEOUT);
+        assert_eq!(reply.status, 400, "{query}");
+    }
+    let nil = "00000000-0000-0000-0000-000000000000";
+    assert_eq!(answer(discovery, "b", nil, b"hi"), 400);
+    assert_eq!(
+        receive(hear(discovery, "c", nil, "?wait=0"), TIMEOUT).status,
+        400
+    );
+    for token in ["", "0", "a"] {
+        assert_eq!(answer(discovery, token, id, b"hi"), 401);
+        assert_eq!(
+            receive(hear(discovery, token, id, "?wait=0"), TIMEOUT).status,
+            401
+        );
+    }
+}
+
 #[test]
 fn termination_is_not_held_up_by_a_waiting_poll() {
     let (mut server, discovery, _) = start();

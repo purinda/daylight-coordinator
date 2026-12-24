@@ -129,6 +129,13 @@ impl Directory {
             Self::Apple(auth) => auth.tick(),
         }
     }
+
+    fn discovery(&self) -> &Discovery {
+        match self {
+            Self::Accounts(api) => api,
+            Self::Apple(auth) => auth.discovery(),
+        }
+    }
 }
 
 fn admin_token() -> io::Result<Option<String>> {
@@ -227,11 +234,20 @@ async fn main() -> io::Result<()> {
             }
             Some(result) = servers.join_next(), if !servers.is_empty() => return result?,
             _ = tick.tick() => {
-                coordinator.expire(Clock::now(start));
-                if let Some(api) = &discovery { api.tick(); }
+                let now = Clock::now(start);
+                coordinator.expire(now);
+                if let Some(api) = &discovery {
+                    api.tick();
+                    coordinator.count_matches(api.discovery().take_answered(), now);
+                }
             }
             Some(query) = inbox.recv() => {
-                let _ = query.send(coordinator.stats(Clock::now(start)));
+                let now = Clock::now(start);
+                let activity = discovery.as_ref().map(|api| {
+                    coordinator.count_matches(api.discovery().take_answered(), now);
+                    api.discovery().activity()
+                });
+                let _ = query.send(coordinator.stats(activity.unwrap_or_default(), now));
             }
             received = udp.recv_from(&mut buffer) => {
                 match received {

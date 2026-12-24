@@ -1,4 +1,5 @@
 use crate::Clock;
+use crate::discovery::Activity;
 use crate::wire::{Claim, Cookies, Frame, PairId, SessionId};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -26,12 +27,12 @@ pub struct Stats {
 struct History<const N: usize>([(u64, u64); N]);
 
 impl<const N: usize> History<N> {
-    fn record(&mut self, number: u64) {
+    fn record(&mut self, number: u64, count: u64) {
         let slot = &mut self.0[number as usize % N];
         if slot.0 != number {
             *slot = (number, 0);
         }
-        slot.1 = slot.1.saturating_add(1);
+        slot.1 = slot.1.saturating_add(count);
     }
 
     fn values(&self, now: u64) -> Vec<u64> {
@@ -183,8 +184,7 @@ impl Coordinator {
                 return None;
             }
             if self.recent.insert(attempt, clock.ms).is_none() {
-                self.minutes.record(clock.unix / 60);
-                self.hours.record(clock.unix / 3600);
+                self.count_matches(1, clock);
             }
         }
         self.peers.insert(
@@ -197,9 +197,19 @@ impl Coordinator {
         Some(request.answer(other))
     }
 
-    pub fn stats(&self, clock: Clock) -> Stats {
-        let mut active_registrations = 0;
-        let mut active_pairs = 0;
+    /// Adds connection attempts whose two devices were given each other's
+    /// addresses, over UDP or through the directory.
+    pub fn count_matches(&mut self, count: u64, clock: Clock) {
+        self.minutes.record(clock.unix / 60, count);
+        self.hours.record(clock.unix / 3600, count);
+    }
+
+    /// The aggregates the owner sees. `directory` adds the attempts whose
+    /// devices swap addresses there. Each request registers one device, and
+    /// its answer the other.
+    pub fn stats(&self, directory: Activity, clock: Clock) -> Stats {
+        let mut active_registrations = directory.requests + directory.answered;
+        let mut active_pairs = directory.answered;
         for ((pair, role), lease) in &self.peers {
             if lease.active(clock) {
                 active_registrations += 1;

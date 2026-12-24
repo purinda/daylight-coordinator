@@ -1,8 +1,8 @@
 //! Optional loopback API. A device credential authorizes presence, and
-//! opaque wake requests between devices on the same account. Neither grants
-//! access to a host. The account and device numbers come from the
-//! credentials: local to this process for the test account file, stored
-//! with each session for Sign in with Apple.
+//! opaque wake requests between devices on the same account, with their
+//! answers. None grants access to a host. The account and device numbers
+//! come from the credentials: local to this process for the test account
+//! file, stored with each session for Sign in with Apple.
 mod inbox;
 
 use axum::{
@@ -14,7 +14,8 @@ use axum::{
     routing::{delete, get, put},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use inbox::{Batch, Cursor, Inbox, Receipt, Wake};
+pub use inbox::Activity;
+use inbox::{Answered, Batch, Cursor, Inbox, Receipt, Wake};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,6 +41,12 @@ const MAX_REQUESTS: usize = 8192;
 /// Polls held open at once across all listings. Each holds a connection,
 /// so this keeps room for ordinary directory requests.
 const MAX_WAITING: usize = 256;
+/// Polls for answers held open at once, apart from those above so that
+/// neither kind can crowd out the other.
+const MAX_LISTENING: usize = 256;
+/// A device connects to one host at a time. This leaves room for polls it
+/// abandoned that the server has yet to notice.
+const LISTENING_PER_DEVICE: usize = 4;
 /// Suggested pause for a poll that found every waiting place taken.
 const WAITING_RETRY: Duration = Duration::from_secs(5);
 /// How long a revoked device stays refused after revocation. A request
@@ -127,6 +134,18 @@ enum Collected {
     Wait(oneshot::Receiver<Wake>),
 }
 
+/// What a poll for an answer found.
+enum Heard {
+    Answer(Reply),
+    Nothing,
+    Wait(oneshot::Receiver<Wake>),
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Reply {
+    answer: String,
+}
+
 #[derive(Serialize)]
 struct Host {
     id: String,
@@ -147,6 +166,8 @@ struct Directory {
     leases: u64,
     /// Recently revoked owners, and when each may be forgotten.
     revoked: HashMap<usize, Instant>,
+    /// Requests answered since the count was last taken.
+    answered: u64,
 }
 
 impl Directory {
@@ -327,6 +348,88 @@ impl Directory {
         }
         Ok(Collected::Wait(listing.inbox.wait()))
     }
+
+    /// Keeps a publisher's answer to a request that it collected from its own
+    /// listing, for the device that sent the request.
+    fn answer(
+        &mut self,
+        caller: Device,
+        host: Uuid,
+        id: Uuid,
+        payload: Box<[u8]>,
+        now: Instant,
+    ) -> Result<(), StatusCode> {
+        self.expire(now);
+        self.admit(caller)?;
+        let listing = self
+            .listings
+            .get_mut(&(caller.account, host))
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if listing.owner != caller.owner {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        match listing.inbox.answer(id, payload) {
+            Answered::First => self.answered += 1,
+            Answered::Repeated => {}
+            Answered::Conflicting => return Err(StatusCode::CONFLICT),
+            Answered::Unknown => return Err(StatusCode::NOT_FOUND),
+        }
+        Ok(())
+    }
+
+    /// One look at the answer to the caller's own request. With `wait` and
+    /// none yet, the poll registers to hear of it instead. A request that
+    /// ended, or never was the caller's, is not found.
+    fn hear(
+        &mut self,
+        caller: Device,
+        host: Uuid,
+        id: Uuid,
+        now: Instant,
+        wait: bool,
+    ) -> Result<Heard, Refusal> {
+        self.expire(now);
+        // A poll that replaces this request's waiting one takes its place.
+        let listening: Vec<usize> = self
+            .listings
+            .values()
+            .flat_map(|listing| listing.inbox.listeners())
+            .filter(|(request, _)| *request != id)
+            .map(|(_, sender)| sender)
+            .collect();
+        let listing = self
+            .listings
+            .get_mut(&(caller.account, host))
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let answer = listing
+            .inbox
+            .heard(caller.owner, id)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if let Some(answer) = answer {
+            return Ok(Heard::Answer(Reply {
+                answer: STANDARD.encode(answer),
+            }));
+        }
+        if !wait {
+            return Ok(Heard::Nothing);
+        }
+        let own = listening.iter().filter(|s| **s == caller.owner).count();
+        if own >= LISTENING_PER_DEVICE || listening.len() >= MAX_LISTENING {
+            return Err(Refusal::busy(WAITING_RETRY));
+        }
+        let waiting = listing.inbox.listen(caller.owner, id);
+        Ok(Heard::Wait(waiting.ok_or(StatusCode::NOT_FOUND)?))
+    }
+
+    fn activity(&self) -> Activity {
+        self.listings
+            .values()
+            .map(|listing| listing.inbox.activity())
+            .fold(Activity::default(), |sum, one| Activity {
+                requests: sum.requests + one.requests,
+                answered: sum.answered + one.answered,
+            })
+    }
 }
 
 pub struct Discovery {
@@ -426,6 +529,18 @@ impl Discovery {
         self.directory.lock().unwrap().revoke(owner, Instant::now());
     }
 
+    /// Requests that could still lead to a connection, across every account.
+    pub fn activity(&self) -> Activity {
+        let mut directory = self.directory.lock().unwrap();
+        directory.expire(Instant::now());
+        directory.activity()
+    }
+
+    /// How many requests were answered since the last call.
+    pub fn take_answered(&self) -> u64 {
+        std::mem::take(&mut self.directory.lock().unwrap().answered)
+    }
+
     fn authenticate(&self, headers: &HeaderMap) -> Option<Device> {
         self.credentials.device(&bearer(headers)?)
     }
@@ -436,6 +551,10 @@ impl Discovery {
             .route("/v1/hosts/{id}", put(register).delete(remove))
             .route("/v1/hosts/{id}/requests", get(collect).post(submit))
             .route("/v1/hosts/{id}/requests/{request}", delete(cancel))
+            .route(
+                "/v1/hosts/{id}/requests/{request}/answer",
+                get(hear).put(answer),
+            )
     }
 
     /// The whole listener for the test account file. Every path requires a
@@ -583,19 +702,24 @@ async fn submit(
 ) -> Result<(StatusCode, Json<Receipt>), Refusal> {
     let host = path_id(&host)?;
     let encoded = body.map_err(|rejection| rejection.status())?.0.request;
-    // Canonical, padded standard base64 only.
-    let payload = STANDARD
-        .decode(encoded)
-        .ok()
-        .filter(|bytes| inbox::PAYLOAD.contains(&bytes.len()))
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let payload = payload(&encoded)?;
     let id = random_id().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let receipt =
         api.directory
             .lock()
             .unwrap()
-            .submit(caller, host, payload.into(), id, Instant::now())?;
+            .submit(caller, host, payload, id, Instant::now())?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+/// Canonical, padded standard base64 only.
+fn payload(encoded: &str) -> Result<Box<[u8]>, StatusCode> {
+    STANDARD
+        .decode(encoded)
+        .ok()
+        .filter(|bytes| inbox::PAYLOAD.contains(&bytes.len()))
+        .map(Into::into)
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 async fn cancel(
@@ -638,6 +762,63 @@ async fn collect(
         };
         tokio::select! {
             // An arrival, or the listing ending, means look again.
+            wake = woken => if wake == Ok(Wake::Replaced) {
+                return Err(StatusCode::CONFLICT.into());
+            },
+            () = time::sleep_until(deadline.into()) => {}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    answer: String,
+}
+
+async fn answer(
+    State(api): State<Arc<Discovery>>,
+    Extension(caller): Extension<Device>,
+    Path((host, id)): Path<(String, String)>,
+    body: Result<Json<Answer>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let (host, id) = (path_id(&host)?, path_id(&id)?);
+    let payload = payload(&body.map_err(|rejection| rejection.status())?.0.answer)?;
+    api.directory
+        .lock()
+        .unwrap()
+        .answer(caller, host, id, payload, Instant::now())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Long polls until the host answers or `wait` passes, which ends with 204.
+/// A request that expires, is withdrawn or loses its listing ends the poll at
+/// once, as nobody can answer it any more.
+async fn hear(
+    State(api): State<Arc<Discovery>>,
+    Extension(caller): Extension<Device>,
+    Path((host, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Refusal> {
+    let (host, id) = (path_id(&host)?, path_id(&id)?);
+    let (wait, None) = poll_query(query.as_deref())? else {
+        return Err(StatusCode::BAD_REQUEST.into());
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let now = Instant::now();
+        let heard = api
+            .directory
+            .lock()
+            .unwrap()
+            .hear(caller, host, id, now, now < deadline)?;
+        let woken = match heard {
+            Heard::Answer(reply) => return Ok(Json(reply).into_response()),
+            Heard::Nothing => return Ok(StatusCode::NO_CONTENT.into_response()),
+            Heard::Wait(woken) => woken,
+        };
+        tokio::select! {
+            // An answer, or the request ending, means look again.
             wake = woken => if wake == Ok(Wake::Replaced) {
                 return Err(StatusCode::CONFLICT.into());
             },

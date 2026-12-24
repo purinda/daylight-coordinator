@@ -8,6 +8,12 @@ const NOW: Clock = Clock {
     unix: 1_800_000_000,
 };
 
+/// No attempts in the directory.
+const NONE: Activity = Activity {
+    requests: 0,
+    answered: 0,
+};
+
 fn after(seconds: u64) -> Clock {
     Clock {
         ms: NOW.ms + seconds * 1000,
@@ -51,7 +57,7 @@ fn matching_requires_a_registered_opposite_role_in_the_same_pair() {
     let mut server = Coordinator::new(&[11; 32]);
     let host = register(&mut server, HOST, 1, 11, NOW);
     let client = register(&mut server, CLIENT, 2, 12, NOW);
-    assert_eq!(server.stats(NOW).active_registrations, 0);
+    assert_eq!(server.stats(NONE, NOW).active_registrations, 0);
     let waiting = server.receive(&host, HOST, NOW).unwrap();
     assert_eq!(waiting[4], 5);
     assert_eq!(waiting[5..56], host[5..56]);
@@ -71,7 +77,7 @@ fn matching_requires_a_registered_opposite_role_in_the_same_pair() {
         assert_eq!(result[8], repeated);
         assert_eq!(result[88..], client[88..]);
     }
-    let stats = server.stats(NOW);
+    let stats = server.stats(NONE, NOW);
     assert_eq!(stats.active_registrations, 3);
     assert_eq!(stats.active_pairs, 1);
     assert_eq!(stats.matches_last_hour[59], 1);
@@ -81,13 +87,19 @@ fn matching_requires_a_registered_opposite_role_in_the_same_pair() {
     let mut retry = client;
     retry[104] = 203;
     server.receive(&retry, CLIENT, NOW).unwrap();
-    assert_eq!(server.stats(NOW).matches_last_hour[59], 2);
+    assert_eq!(server.stats(NONE, NOW).matches_last_hour[59], 2);
     server.receive(&client, CLIENT, NOW).unwrap();
-    assert_eq!(server.stats(NOW).matches_last_hour[59], 2);
-    assert_eq!(server.stats(after(60)).matches_last_hour[58], 2);
-    assert_eq!(server.stats(after(3600)).matches_last_day[22], 2);
-    assert_eq!(server.stats(after(3600)).matches_last_hour, vec![0; 60]);
-    assert_eq!(server.stats(after(86400)).matches_last_day, vec![0; 24]);
+    assert_eq!(server.stats(NONE, NOW).matches_last_hour[59], 2);
+    assert_eq!(server.stats(NONE, after(60)).matches_last_hour[58], 2);
+    assert_eq!(server.stats(NONE, after(3600)).matches_last_day[22], 2);
+    assert_eq!(
+        server.stats(NONE, after(3600)).matches_last_hour,
+        vec![0; 60]
+    );
+    assert_eq!(
+        server.stats(NONE, after(86400)).matches_last_day,
+        vec![0; 24]
+    );
 }
 
 #[test]
@@ -120,7 +132,7 @@ fn malformed_and_response_packets_are_silently_dropped() {
         invalid[range].fill(0);
         assert!(server.receive(&invalid, HOST, NOW).is_none());
     }
-    assert_eq!(server.stats(NOW).rejected_packets, 15);
+    assert_eq!(server.stats(NONE, NOW).rejected_packets, 15);
     assert!(server.peers.is_empty());
 }
 
@@ -151,9 +163,9 @@ fn cookie_binds_ip_port_pair_role_key_and_monotonic_deadline() {
     );
     assert!(server.receive(&request, HOST, after(30)).is_none());
     assert!(server.receive(&request, HOST, after(29)).is_some());
-    assert_eq!(server.stats(after(29)).active_registrations, 1);
+    assert_eq!(server.stats(NONE, after(29)).active_registrations, 1);
     // A valid cookie cannot extend an expired signed claim.
-    assert_eq!(server.stats(after(31)).active_registrations, 0);
+    assert_eq!(server.stats(NONE, after(31)).active_registrations, 0);
 }
 
 #[test]
@@ -179,8 +191,8 @@ fn stale_future_and_empty_claims_cannot_overwrite_a_live_peer() {
     server.expire(after(30));
     assert!(server.peers.is_empty());
     assert!(server.recent.is_empty());
-    assert_eq!(server.stats(after(30)).active_pairs, 0);
-    assert_eq!(server.stats(after(30)).matches_last_hour[59], 1);
+    assert_eq!(server.stats(NONE, after(30)).active_pairs, 0);
+    assert_eq!(server.stats(NONE, after(30)).matches_last_hour[59], 1);
 }
 
 #[test]
@@ -191,7 +203,7 @@ fn limiters_recover_and_do_not_allocate_per_incoming_ip() {
         assert!(server.receive(&request, HOST, NOW).is_some());
     }
     assert!(server.receive(&request, CLIENT, NOW).is_none());
-    assert_eq!(server.stats(NOW).rejected_packets, 1);
+    assert_eq!(server.stats(NONE, NOW).rejected_packets, 1);
     assert!(server.receive(&request, HOST, after(1)).is_some());
     assert_eq!(server.limits.sources.len(), SOURCE_BUCKETS);
     assert!(server.peers.is_empty());
@@ -223,4 +235,31 @@ fn registration_capacity_fails_closed_but_refreshes_existing_slots() {
     assert!(server.receive(&request, HOST, NOW).is_some());
     assert!(server.receive(&request, HOST, NOW).is_some());
     assert_eq!(server.peers.len(), MAX_REGISTRATIONS);
+}
+
+#[test]
+fn attempts_through_the_directory_count_like_those_over_udp() {
+    let mut server = Coordinator::new(&[7; 32]);
+    register_pair(&mut server);
+    server.count_matches(3, after(60));
+    server.count_matches(0, after(60));
+    // Two requests wait there, and a third was answered.
+    let directory = Activity {
+        requests: 3,
+        answered: 1,
+    };
+    let stats = server.stats(directory, after(60));
+    assert_eq!(stats.active_registrations, 4);
+    assert_eq!(stats.active_pairs, 1);
+    assert_eq!(stats.matches_last_hour[58..], [1, 3]);
+    assert_eq!(stats.matches_last_day.iter().sum::<u64>(), 4);
+    let stats = server.stats(directory, NOW);
+    assert_eq!((stats.active_registrations, stats.active_pairs), (6, 2));
+}
+
+fn register_pair(server: &mut Coordinator) {
+    for (source, role) in [(HOST, 1), (CLIENT, 2)] {
+        let claim = register(server, source, role, 9, NOW);
+        server.receive(&claim, source, NOW).unwrap();
+    }
 }
