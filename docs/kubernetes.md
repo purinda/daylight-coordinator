@@ -130,6 +130,15 @@ no requests to Apple. Run a real login separately before rollout.
 python3 tests/https_smoke.py daylight-coordinator:dev
 ```
 
+For the optional LAN dashboard, also run the following check on Linux
+with Docker's default IPv4 bridge. It starts the release image with a
+temporary owner password, tests both trusted and untrusted gateway
+addresses and checks that the public listener rejects all dashboard paths.
+
+```sh
+python3 tests/owner_smoke.py daylight-coordinator:dev
+```
+
 ## Stable IPv4 addresses
 
 The coordinator is IPv4-only. Both Services request a single-stack IPv4
