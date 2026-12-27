@@ -5,6 +5,8 @@
 //! file, stored with each session for Sign in with Apple.
 mod inbox;
 
+use crate::usage::{self, Usage};
+
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, RawQuery, Request, State, rejection::JsonRejection},
@@ -168,6 +170,8 @@ struct Directory {
     revoked: HashMap<usize, Instant>,
     /// Requests answered since the count was last taken.
     answered: u64,
+    // Only enabled for the loopback owner service.
+    usage: Option<Usage>,
 }
 
 impl Directory {
@@ -282,6 +286,7 @@ impl Directory {
         payload: Box<[u8]>,
         id: Uuid,
         now: Instant,
+        country: &'static str,
     ) -> Result<Receipt, Refusal> {
         self.expire(now);
         self.admit(caller)?;
@@ -301,7 +306,13 @@ impl Directory {
             // A fixed hint reveals nothing about other accounts' requests.
             return Err(Refusal::busy(inbox::LIFETIME));
         }
-        Ok(listing.inbox.push(id, caller.owner, payload, now))
+        let receipt = listing.inbox.push(id, caller.owner, payload, now);
+        // The existing receipt path above excludes retries, even when the
+        // caller's network changed. Only the initiating account counts.
+        if let Some(usage) = &mut self.usage {
+            usage.record(crate::auth::unix_now(), caller.account, country);
+        }
+        Ok(receipt)
     }
 
     /// Only the sending device can withdraw a request. Anything else
@@ -519,8 +530,16 @@ impl Discovery {
         }
     }
 
+    pub fn enable_usage(&self) {
+        self.directory.lock().unwrap().usage = Some(Usage::new(crate::auth::unix_now()));
+    }
+
     pub fn expire(&self) {
-        self.directory.lock().unwrap().expire(Instant::now());
+        let mut directory = self.directory.lock().unwrap();
+        directory.expire(Instant::now());
+        if let Some(usage) = &mut directory.usage {
+            usage.advance(crate::auth::unix_now());
+        }
     }
 
     /// Withdraws the listings and requests of a device whose credential
@@ -530,10 +549,11 @@ impl Discovery {
     }
 
     /// Requests that could still lead to a connection, across every account.
-    pub fn activity(&self) -> Activity {
+    pub fn activity(&self, unix: u64) -> (Activity, Option<Vec<usage::Day>>) {
         let mut directory = self.directory.lock().unwrap();
         directory.expire(Instant::now());
-        directory.activity()
+        let usage = directory.usage.as_mut().map(|usage| usage.snapshot(unix));
+        (directory.activity(), usage)
     }
 
     /// How many requests were answered since the last call.
@@ -698,17 +718,19 @@ async fn submit(
     State(api): State<Arc<Discovery>>,
     Extension(caller): Extension<Device>,
     Path(host): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Receipt>), Refusal> {
     let host = path_id(&host)?;
     let encoded = body.map_err(|rejection| rejection.status())?.0.request;
     let payload = payload(&encoded)?;
     let id = random_id().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let country = usage::country(&headers);
     let receipt =
         api.directory
             .lock()
             .unwrap()
-            .submit(caller, host, payload, id, Instant::now())?;
+            .submit(caller, host, payload, id, Instant::now(), country)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 

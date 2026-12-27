@@ -3,6 +3,7 @@ mod admin;
 mod auth;
 mod discovery;
 mod rendezvous;
+mod usage;
 mod wire;
 
 use auth::Auth;
@@ -189,6 +190,9 @@ async fn main() -> io::Result<()> {
     let (shutdown, _) = watch::channel(());
     let mut servers = JoinSet::new();
     let admin_address = if let Some(token) = token {
+        if let Some(api) = &discovery {
+            api.discovery().enable_usage();
+        }
         http(
             &mut servers,
             shutdown.subscribe(),
@@ -243,11 +247,13 @@ async fn main() -> io::Result<()> {
             }
             Some(query) = inbox.recv() => {
                 let now = Clock::now(start);
-                let activity = discovery.as_ref().map(|api| {
+                let (activity, daily_usage) = discovery.as_ref().map(|api| {
                     coordinator.count_matches(api.discovery().take_answered(), now);
-                    api.discovery().activity()
-                });
-                let _ = query.send(coordinator.stats(activity.unwrap_or_default(), now));
+                    api.discovery().activity(now.unix)
+                }).unwrap_or_default();
+                let mut stats = coordinator.stats(activity, now);
+                stats.daily_usage = daily_usage;
+                let _ = query.send(stats);
             }
             received = udp.recv_from(&mut buffer) => {
                 match received {

@@ -552,17 +552,7 @@ fn an_answer_reaches_only_the_waiting_sender_and_counts_for_the_owner() {
         assert_eq!(reply.status, 404);
     }
 
-    let credentials = STANDARD.encode(format!("owner:{}", "a".repeat(64)));
-    let stats = receive(
-        raw(
-            admin,
-            &format!(
-                "GET /api/stats HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Basic {credentials}\r\nConnection: close\r\n\r\n"
-            ),
-        ),
-        TIMEOUT,
-    )
-    .json();
+    let stats = owner_stats(admin);
     assert_eq!(stats["active_registrations"], 2);
     assert_eq!(stats["active_pairs"], 1);
     let hour = stats["matches_last_hour"].as_array().unwrap();
@@ -670,4 +660,88 @@ fn termination_is_not_held_up_by_a_waiting_poll() {
         assert!(Instant::now() < deadline, "a waiting poll delayed shutdown");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn owner_stats(admin: SocketAddr) -> Value {
+    let credentials = STANDARD.encode(format!("owner:{}", "a".repeat(64)));
+    receive(
+        raw(
+            admin,
+            &format!(
+                "GET /api/stats HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Basic {credentials}\r\nConnection: close\r\n\r\n"
+            ),
+        ),
+        TIMEOUT,
+    )
+    .json()
+}
+
+#[test]
+fn daily_usage_counts_attempts_by_origin_and_accounts_across_devices() {
+    let (_server, discovery, admin) = start();
+    publish(discovery, "b");
+    let post = |token: &str, request: &str, headers: &str| {
+        let body = json!({"request": STANDARD.encode(request)}).to_string();
+        let text = format!(
+            "POST {} HTTP/1.1\r\nHost: {discovery}\r\nAuthorization: Bearer {}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            requests(),
+            token.repeat(64),
+            body.len()
+        );
+        receive(raw(discovery, &text), TIMEOUT)
+    };
+    let au = "X-Daylight-Country: AU\r\nX-Real-IP: 192.0.2.31\r\n";
+    assert_eq!(post("f", "denied", au).status, 401);
+    assert_eq!(post("d", "another account", au).status, 404);
+    assert_eq!(poll(discovery, "b", "wait=0").status, 200);
+    assert_eq!(request(discovery, "GET", "/v1/hosts", "c", "").0, 200);
+    let first = post("c", "one", au);
+    assert_eq!(first.status, 202);
+    // Same queued request retried on another network retains its original origin.
+    assert_eq!(
+        post("c", "one", "X-Daylight-Country: US\r\n").json()["id"],
+        first.json()["id"]
+    );
+    assert_eq!(post("e", "two", "X-Daylight-Country: RO\r\n").status, 202);
+    assert_eq!(
+        post(
+            "c",
+            "three",
+            "CF-IPCountry: FR\r\nX-Forwarded-For: 192.0.2.9\r\n"
+        )
+        .status,
+        202
+    );
+    assert_eq!(
+        post(
+            "c",
+            "four",
+            "X-Daylight-Country: US\r\nX-Daylight-Country: AU\r\n"
+        )
+        .status,
+        202
+    );
+    let stats = owner_stats(admin);
+    let days = stats["daily_usage"].as_array().unwrap();
+    let day = days.last().unwrap();
+    let start = stats["as_of"].as_u64().unwrap() / 86400 * 86400;
+    assert_eq!(
+        *day,
+        json!({
+            "day_start":start, "estimated_accounts":1, "connection_requests":4,
+            "requests_by_country":{"AU":1,"RO":1,"unknown":2}
+        })
+    );
+    let output = stats.to_string();
+    for private in [
+        "192.0.2.",
+        "alpha",
+        ID,
+        "Mac Studio",
+        first.json()["id"].as_str().unwrap(),
+    ] {
+        assert!(!output.contains(private));
+    }
+    assert_eq!(request(discovery, "GET", "/api/stats", "c", "").0, 404);
+    assert_eq!(request(admin, "GET", "/api/stats", "c", "").0, 401);
 }

@@ -20,6 +20,8 @@ pub struct Stats {
     as_of: u64,
     matches_last_hour: Vec<u64>,
     matches_last_day: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_usage: Option<Vec<crate::usage::Day>>,
 }
 
 // Fixed-size rings. Absolute bucket numbers avoid retaining or replaying
@@ -226,6 +228,7 @@ impl Coordinator {
             as_of: clock.unix,
             matches_last_hour: self.minutes.values(clock.unix / 60),
             matches_last_day: self.hours.values(clock.unix / 3600),
+            daily_usage: None,
         }
     }
 }
