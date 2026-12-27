@@ -44,6 +44,20 @@
     </div>
   </section>
 
+  <section id="usage" class="panel usage" aria-label="Internet activity" hidden>
+    <div>
+      <h2 id="dailyTitle">Daily active accounts</h2>
+      <p id="dailyDescription">Estimated accounts that tried to connect over the internet.</p>
+      <div id="days" role="group" aria-labelledby="dailyTitle" aria-describedby="dailyDescription"></div>
+    </div>
+    <div id="origins">
+      <h2 id="countryTitle">Requests by country</h2>
+      <p id="countrySummary" aria-live="polite"></p>
+      <ul id="countries" aria-labelledby="countryTitle" aria-describedby="countrySummary"></ul>
+      <p id="countryHint" hidden></p>
+    </div>
+  </section>
+
   <section class="panel history">
     <div class="row heading">
       <div><h2>Matched connection attempts</h2><p id="summary" aria-live="polite">Loading statistics…</p></div>

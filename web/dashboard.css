@@ -15,7 +15,7 @@
 body, h1, h2, h3, p { margin: 0 }
 button { cursor: pointer; border: none; background: none; color: inherit; font: inherit; font-weight: 500 }
 button:disabled { cursor: default; opacity: .52 }
-button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+button:focus-visible, #countries:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
 button:active:enabled { filter: brightness(.88) }
 h1 { font-size: 29px; line-height: 1.16; letter-spacing: -.75px }
 h2 { font-size: 19px; line-height: 1.25; letter-spacing: -.3px }
@@ -44,7 +44,37 @@ header > .row { height: 74px }
 .metrics svg { color: var(--link) }
 .metrics strong { display: block; font-size: clamp(26px,3vw,33px); font-weight: 600; letter-spacing: -.6px; line-height: 1.25; margin: 11px 0 4px }
 small, p, .note { font-size: 13px; color: var(--detail) }
-.history { margin-top: 20px; padding: 25px 28px 24px }
+.history, .usage { margin-top: 20px; padding: 25px 28px 24px }
+.usage { display: grid; grid-template-columns: 1fr 1fr; gap: 48px }
+.usage > div { min-width: 0 }
+.usage p { margin-top: 6px; font-size: 14px }
+#days, #countries { display: grid; gap: 3px; margin: 14px 0 0; padding: 0 }
+#days button, #countries li {
+  display: grid; grid-template-columns: 96px 1fr minmax(40px, auto); align-items: center;
+  gap: 12px; min-height: 34px; font-size: 13px; text-align: left; overflow-wrap: anywhere;
+}
+#days button { padding: 6px 10px; border-radius: 8px; margin-inline: -10px }
+#days button:hover { background: #f3f5f8 }
+#days button[aria-pressed=true] { background: #e9f3ff; color: #0059b6 }
+#countries { max-height: 256px; overflow: auto; list-style: none }
+#countries li { grid-template-columns: minmax(0, 1.25fr) 1fr minmax(32px, auto) 52px }
+.usage strong, #countries small { font-size: 13px; text-align: right }
+.usage strong { font-weight: 600 }
+.meter { height: 7px; background: #edf0f4; border-radius: 4px }
+.meter span { display: block; height: 100%; background: #9dc9fa; border-radius: inherit }
+[aria-pressed=true] .meter span { background: var(--link) }
+#countries .meter span { background: #087d72 }
+#countryHint { font-size: 13px; margin-top: 12px }
+@media(max-width: 800px) {
+  .usage { grid-template-columns: 1fr; gap: 20px }
+  #origins { border-top: 1px solid var(--line); padding-top: 20px }
+  #days button, #countries li { min-height: 40px }
+  #countries { max-height: 298px }
+}
+@media(max-width: 450px) {
+  #countries li { grid-template-columns: minmax(0, 1fr) minmax(32px, auto) 52px }
+  #countries .meter { display: none }
+}
 .heading { align-items: start; flex-wrap: wrap }
 #summary { margin-top: 6px; font-size: 14px }
 .range { border-radius: 10px; padding: 3px; background: #edeef1; display: flex }
@@ -78,7 +108,7 @@ small, p, .note { font-size: 13px; color: var(--detail) }
   .metrics > div { padding: 17px }
   .metrics > div:nth-child(3) { border-left: none }
   .metrics > div:nth-child(n+3) { border-top: 1px solid #e4e5e8 }
-  .history { padding: 20px }
+  .history, .usage { padding: 20px }
 }
 @media(max-width: 570px) {
   .wrap { width: calc(100% - 28px) }

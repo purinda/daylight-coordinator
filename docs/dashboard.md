@@ -90,8 +90,12 @@ available again.
 ## Daily internet usage
 
 With both the directory and owner listener enabled, the JSON API adds
-`daily_usage`. The dashboard charts still show matched attempts. To read
-the newest day with `jq`, use the same owner password prompt.
+`daily_usage`. **Daily active accounts** lists the estimated counts for
+each UTC day, most recent first. Choose a day to see **Requests by country**
+for that day. Percentages use all accepted requests that day, including
+those with an unknown country. The current day updates as requests arrive.
+The matched attempts chart below uses local time and has its own range.
+To read the newest day with `jq`, use the same owner password prompt.
 
 ```sh
 curl --noproxy '*' --fail --silent --show-error --user owner \
@@ -119,3 +123,11 @@ The estimate uses a fixed 128 KiB bitmap. The coordinator replaces it and
 its random mapping each UTC day. Only daily totals survive that rotation.
 The owner API returns no IP addresses, account or device identifiers,
 credentials, request payloads or individual session records.
+
+## Check the dashboard locally
+
+With Node.js and Playwright’s Chromium and WebKit engines installed, run
+`node --test tests/dashboard.cjs` from the project root. The test uses
+local assets and synthetic counters with no owner token or running service.
+Set `DAYLIGHT_RENDER_DIR` to a local output directory to save desktop and
+mobile screenshots.
