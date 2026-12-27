@@ -33,6 +33,13 @@ To rotate access, replace the environment secret and restart the coordinator.
 The previous password stops working. Restarting clears the in-memory history
 and all current registrations.
 
+## View a Kubernetes deployment
+
+Use a [loopback-only port forward](kubernetes.md#private-owner-dashboard).
+Keep the terminal running while viewing the dashboard or querying the API.
+The dashboard uses one shared owner credential. Signing in to the Daylight
+app with Apple grants no dashboard permissions.
+
 ## View an AWS instance over SSH
 
 Keep the coordinator’s admin listener bound to `127.0.0.1`. Leave TCP port
@@ -54,12 +61,13 @@ the local URL together. Close the tunnel with Control-C.
 
 ## Verify access and read the counters
 
-From the Mac, check for `401 Unauthorized` and a Basic challenge, then request
-the JSON counters with the password prompt. Both checks use the local listener
-or SSH tunnel. No password appears in the command history.
+On the Mac, first confirm that the local process or your tunnel is listening.
+Check for `401 Unauthorized` and a Basic challenge before requesting the
+JSON counters. Enter the owner token at curl's password prompt to keep it
+out of the URL, command history and process arguments.
 
 ```sh
-curl --noproxy '*' --head http://127.0.0.1:47991/
+curl --noproxy '*' --head http://127.0.0.1:47991/api/stats
 curl --noproxy '*' --fail --user owner http://127.0.0.1:47991/api/stats
 ```
 
@@ -79,6 +87,35 @@ available again.
   buckets and the last 24 hours shows 24 hour buckets. Both include the
   current partial bucket. Times use the browser’s local time zone.
 
-The statistics API provides only aggregate counts, uptime and the server
-timestamp. Neither the dashboard nor its API returns addresses, device
-identifiers, certificates, connection requests or individual connection records.
+## Daily internet usage
+
+With both the directory and owner listener enabled, the JSON API adds
+`daily_usage`. The dashboard charts still show matched attempts. To read
+the newest day with `jq`, use the same owner password prompt.
+
+```sh
+curl --noproxy '*' --fail --silent --show-error --user owner \
+  http://127.0.0.1:47991/api/stats | jq '.daily_usage[-1]'
+```
+
+The array contains up to seven UTC days, oldest first. Today is partial.
+The first day starts counting when the process starts. A restart clears
+the history. Each entry contains four fields.
+
+| Field | Meaning |
+| --- | --- |
+| `day_start` | Midnight UTC in Unix seconds. |
+| `estimated_accounts` | Approximate number of accounts that initiated at least one accepted internet connection request that day. A full counting bitmap yields `null`. |
+| `connection_requests` | Number of newly queued requests. A retry that receives the original receipt adds nothing. |
+| `requests_by_country` | Counts of those requests by the initiating client's network country. Missing, invalid or unverified values fall under `unknown`. [Country forwarding](kubernetes.md#optional-country-totals-on-microk8s) is off by default. |
+
+Two devices on one account can make two requests from different countries
+and still count as one account. A VPN or mobile gateway can affect the
+country. An accepted request may never become a stream. Host refreshes,
+polls, rejected requests, legacy UDP traffic and LAN-only sessions add
+nothing to these daily totals.
+
+The estimate uses a fixed 128 KiB bitmap. The coordinator replaces it and
+its random mapping each UTC day. Only daily totals survive that rotation.
+The owner API returns no IP addresses, account or device identifiers,
+credentials, request payloads or individual session records.

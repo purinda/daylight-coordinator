@@ -124,9 +124,10 @@ for target in "${targets[@]}"; do
     fail "plaintext listener"
   present '^ +proxy_read_timeout 35s;$' "read timeout above the 25 s poll"
   present '^ +error_log stderr crit;$' "error log level"
+  expect_count '^ +proxy_set_header X-Daylight-Country [$]daylight_country;$' 1 "overwrite country header"
   if sed -n '/log_format daylight/,/access_log/p' "$rendered" |
-    grep -qE '\$(remote_addr|binary_remote_addr|request|request_uri|uri|args|query_string|http_[a-z_]+|cookie_[a-z_]+|arg_[a-z_]+)\b'; then
-    fail "access log records addresses, paths, queries or headers"
+    grep -qE '\$(remote_addr|realip_remote_addr|binary_remote_addr|gateway_country|daylight_country|request|request_uri|uri|args|query_string|http_[a-z_]+|cookie_[a-z_]+|arg_[a-z_]+)\b'; then
+    fail "access log records addresses, countries, paths, queries or headers"
   fi
 
   # Every image carries a tag or digest; release builds require digests.

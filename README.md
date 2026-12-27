@@ -231,13 +231,16 @@ All leases, connection requests, answers and counters are in memory. The
 program logs its own listening addresses on startup. It does not log incoming
 addresses, tokens, claims, names, identifiers, requests or answers. The admin
 API reports aggregate registrations, active pairs, rejected packets, uptime and
-counts of matched attempts in 60 minute and 24 hour buckets, oldest first. An
-answered request counts as one matched attempt. Retries do not increase that
-count. Direct
-session traffic bypasses the server, so the counters cannot confirm a
-successful connection, a live stream or its bandwidth. The admin API has no
-access to the device directory beyond these counts. A restart clears the
-history and any queued requests.
+matched attempts in 60 one-minute and 24 one-hour buckets, oldest first.
+An answered request counts as one matched attempt. Retries do not increase
+that count.
+
+When the directory and owner API are enabled, [daily usage](docs/dashboard.md#daily-internet-usage)
+also reports estimated accounts initiating internet connections and accepted
+requests by country for up to seven UTC days. Country forwarding is optional
+and off by default. Direct session traffic bypasses the server, so these
+counts cannot confirm a successful connection, a live stream or its bandwidth.
+A restart clears the history and any queued requests.
 
 ## Checks
 

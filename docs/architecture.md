@@ -180,8 +180,17 @@ The optional owner dashboard shows current registrations, matched pairs,
 rejected packets, uptime and matched attempts over the last hour and day.
 A match means the coordinator passed each device of a pair the other’s address. The counts cannot tell the owner whether a connection
 succeeded, how long it lasted or its bitrate.
-The dashboard exposes aggregate counts only. It runs on a separate local port and requires the owner’s credentials. Signing in to Daylight grants access only to your own list of Macs. Restarting the service clears
-the listings, requests, answers, registrations and history. Account sessions survive a restart when the database volume is retained.
+The dashboard runs on a separate local port and requires the owner’s
+credentials. Signing in to Daylight grants access only to your own list of
+Macs. The owner API can also [estimate daily internet usage](dashboard.md#daily-internet-usage).
+It counts accounts initiating requests and totals accepted requests by
+network country when the gateway supplies one. It keeps up to seven UTC
+days of aggregate counts in memory. These counters store no addresses or
+individual connection records.
+
+Restarting the service clears the listings, requests, answers, registrations
+and history. Account sessions survive a restart when the database volume is
+retained.
 
 ## For operators
 

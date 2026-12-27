@@ -206,6 +206,28 @@ unknown. A translated source port can be normal on the client's NAT.
 Testing the WAN address from inside the LAN only checks hairpin routing.
 Finish with two paired Macs on separate networks to verify a direct stream.
 
+### Optional country totals on MicroK8s
+
+The proxy strips `X-Daylight-Country` by default. Leave forwarding off if
+you cannot verify the gateway's source of country information. The owner
+API still counts accepted requests under `unknown`.
+
+To enable forwarding, first configure the HTTPS gateway to remove every
+incoming `X-Daylight-Country` and set a single value from a trusted source.
+For Cloudflare, use [`CF-IPCountry`](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-ipcountry)
+only for requests verified to have passed through your Cloudflare zone.
+Omit the header for direct traffic or ambiguous values. Keep both headers
+out of logs.
+
+Then add `--trusted-country` to the renderer command above. The proxy checks
+the original TCP peer against `--gateway` before accepting two uppercase
+letters. The coordinator maps unrecognised codes to `unknown`. Country
+has no effect on authentication, rate limits or pairing.
+
+Deploy the coordinator with its matching proxy configuration. Older proxies
+may pass through a visitor's header. To disable forwarding, render and
+apply the configuration without `--trusted-country`.
+
 ## DNS for a direct load balancer
 
 Create `A` records with a TTL of about 300 seconds.
@@ -346,19 +368,42 @@ malformed UDP packets, so confirm rendezvous from two Daylight devices.
 
 ## Private owner dashboard
 
-The dashboard stays on the pod's loopback interface. Reach it with an
-authenticated port forward. This needs `pods/portforward` permission in
-the namespace, so limit that role to owners.
+The dashboard and `GET /api/stats` share the pod's loopback listener.
+Neither Kubernetes Service publishes TCP 47991. Keep this port out of
+ingress rules, HAProxy and the public DNS route.
+
+Check the coordinator startup log. If it reports `admin=disabled`, there
+is no listener or daily usage collection. Configure the optional
+[`daylight-admin` Secret](#secrets) with a random token saved in the
+owner's password manager. The coordinator reads it only at startup. Plan a
+rollout after creating, rotating or deleting it. Restarting the one pod
+briefly interrupts discovery and clears all in-memory history.
+
+For an enabled deployment, use the intended Kubernetes context. The example
+uses a context named `microk8s`. The operator needs access to read the
+Deployment, list and read its pods and create `pods/portforward` in
+`daylight`. No Secret read permission is needed to use a token already held
+by the operator.
 
 ```sh
-kubectl -n daylight port-forward deploy/daylight-coordinator 47991:47991
+kubectl --context microk8s -n daylight port-forward --address 127.0.0.1 \
+  deployment/daylight-coordinator 47991:47991
 ```
 
-Open [the local dashboard](http://127.0.0.1:47991/) and sign in as `owner`
-with the token. The coordinator reads `DAYLIGHT_ADMIN_TOKEN` at start.
-After creating, rotating or deleting `daylight-admin`, run
-`kubectl -n daylight rollout restart deploy/daylight-coordinator` at a
-quiet time, because the restart clears in-memory state.
+Wait for `Forwarding from 127.0.0.1:47991`. If the bind fails, stop and
+resolve the conflict before entering credentials. Leave the terminal open.
+Visit [the dashboard](http://127.0.0.1:47991/) or use the
+[JSON API](dashboard.md#verify-access-and-read-the-counters) in another
+terminal. Sign in as `owner` with the exact token. Stop the forward with
+Control-C when finished. If the selected pod restarts, reconnect.
+
+The token is shared. The coordinator cannot tell which person used it or
+verify company membership. Restrict Kubernetes permissions to trusted
+operators. Review cluster-wide grants as well as namespace roles. Anyone
+with access to the token and the listener can read the aggregates. People
+who can [read Secrets or create workloads](https://kubernetes.io/docs/concepts/configuration/secret/)
+in this namespace may also obtain the token. Rotate it if an operator's
+access ends or the token is exposed.
 
 ## Operations
 

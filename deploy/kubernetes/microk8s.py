@@ -19,7 +19,7 @@ def unicast(value):
     return str(ip)
 
 
-def overlay(vip, gateway, repository, digest, pull_secret):
+def overlay(vip, gateway, repository, digest, pull_secret, trusted_country=False):
     patches = []
     for name in ("daylight-rendezvous", "daylight-api"):
         patches.append({
@@ -45,6 +45,9 @@ def overlay(vip, gateway, repository, digest, pull_secret):
         "target": {"kind": "NetworkPolicy", "name": "daylight-coordinator"},
         "patch": json.dumps([{"op": "replace", "path": "/spec/ingress", "value": rules}]),
     })
+    proxy = [f"gateway-trusted.conf=set_real_ip_from {gateway}/32; real_ip_header X-Real-IP;"]
+    if trusted_country:
+        proxy.append(f"gateway-country.conf={gateway} $http_x_daylight_country;")
     return {
         "apiVersion": "kustomize.config.k8s.io/v1beta1",
         "kind": "Kustomization",
@@ -55,7 +58,7 @@ def overlay(vip, gateway, repository, digest, pull_secret):
             "name": "daylight-tls-proxy",
             "namespace": "daylight",
             "behavior": "merge",
-            "literals": [f"gateway-trusted.conf=set_real_ip_from {gateway}/32; real_ip_header X-Real-IP;"],
+            "literals": proxy,
         }],
         "patches": patches,
     }
@@ -65,6 +68,8 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--vip", type=unicast, required=True, help="reserved MetalLB IP shared by UDP and HTTPS")
     cli.add_argument("--gateway", type=unicast, required=True, help="trusted HTTPS reverse proxy IP")
+    cli.add_argument("--trusted-country", action="store_true",
+                     help="only when the gateway overwrites X-Daylight-Country with a verified country code")
     cli.add_argument("--image", required=True, help="registry/repository@sha256:...")
     cli.add_argument("--pull-secret", help="existing image pull Secret in the daylight namespace")
     args = cli.parse_args()
@@ -81,7 +86,7 @@ def main():
         cli.error("use a fully qualified image pinned by digest")
     with tempfile.TemporaryDirectory(dir=HERE / "overlays", prefix=".microk8s-") as path:
         folder = Path(path)
-        spec = overlay(args.vip, args.gateway, *match.groups(), args.pull_secret)
+        spec = overlay(args.vip, args.gateway, *match.groups(), args.pull_secret, args.trusted_country)
         (folder / "kustomization.yaml").write_text(json.dumps(spec))
         subprocess.run(["bash", HERE / "validate.sh", "--release", folder.name], check=True, stdout=sys.stderr)
         subprocess.run(["kubectl", "kustomize", "--kubeconfig", "/dev/null", folder], check=True)
