@@ -1,0 +1,37 @@
+# The trusted gateway checks the browser's network before proxying to this
+# dedicated listener. Only translate the one permitted browser origin.
+map $http_origin $owner_origin {
+    default invalid;
+    "" "";
+    "https://@OWNER_HOST@" "http://127.0.0.1:47991";
+}
+
+server {
+    listen 8444 ssl default_server;
+    server_name @OWNER_HOST@;
+    ssl_certificate $daylight_tls.crt;
+    ssl_certificate_key $daylight_tls.key;
+    access_log off;
+
+    # Test the original TCP peer even if X-Real-IP rewrote $remote_addr.
+    if ($realip_remote_addr != @GATEWAY@) { return 403; }
+    if ($http_host != @OWNER_HOST@) { return 403; }
+    if ($owner_origin = invalid) { return 403; }
+    if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+    if ($request_uri !~ ^/(dashboard\.css|dashboard\.js|daylight\.png|api/stats)?$) { return 404; }
+
+    location / {
+        # Rust authenticates the owner and checks Sec-Fetch-Site. Preserve
+        # both headers, the Basic challenge and the no-store response policy.
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host 127.0.0.1:47991;
+        proxy_set_header Origin $owner_origin;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 5s;
+        proxy_max_temp_file_size 0;
+        proxy_pass http://127.0.0.1:47991;
+    }
+}

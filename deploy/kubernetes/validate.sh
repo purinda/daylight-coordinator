@@ -16,11 +16,13 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 release=0
 proxy=0
+owner=0
 targets=()
 for arg in "$@"; do
   case "$arg" in
     --release) release=1 ;;
     --proxy) proxy=1 ;;
+    --owner) owner=1 ;;  # microk8s.py requests strict private listener checks
     -h | --help)
       sed -n '2,13p' "${BASH_SOURCE[0]}"
       exit 0
@@ -109,17 +111,43 @@ for target in "${targets[@]}"; do
   absent 'privileged: true' "privileged container"
   absent '^ +limits: \{\}$' "missing resource limits"
 
-  # Public exposure: two source-preserving load balancers, HTTPS only.
-  expect_count '^  type: LoadBalancer$' 2 "UDP and HTTPS load balancers"
-  expect_count '^  externalTrafficPolicy: Local$' 2 "source address preservation"
+  # A third Service exists only for the gateway-restricted owner listener.
+  expect_count '^  type: LoadBalancer$' "$((2 + owner))" "load balancers"
+  expect_count '^  externalTrafficPolicy: Local$' "$((2 + owner))" "source address preservation"
   expect_count '^    port: 47990$' 1 "UDP rendezvous port"
   expect_count '^    port: 443$' 1 "HTTPS port"
   absent '^ +- (IPv6)$' "IPv6 service family"
 
   # TLS proxy: loopback upstream only, TLS on every listener, long polls.
   present '^ +server 127\.0\.0\.1:47992 max_fails=0;$' "loopback upstream"
-  [ "$(count 'proxy_pass ')" -eq "$(count 'proxy_pass http://daylight_directory;$')" ] ||
-    fail "proxy_pass to anything but the loopback directory"
+  expect_count '^ +proxy_pass http://daylight_directory;$' 4 "directory routes"
+  expect_count 'proxy_pass ' "$((4 + owner))" "only approved loopback upstreams"
+  expect_count '^ +listen 8443 ssl default_server;$' 1 "directory TLS listener"
+  if [ "$owner" -eq 1 ]; then
+    absent '@(GATEWAY|VIP|OWNER_HOST)@' "unresolved owner placeholder"
+    expect_count '^ +include /etc/daylight/proxy/[*]-owner\.conf;$' 1 "private listener include"
+    expect_count '^  name: daylight-owner$' 1 "private Service"
+    expect_count '^  allocateLoadBalancerNodePorts: false$' 1 "no owner data NodePort"
+    expect_count '^  loadBalancerSourceRanges:$' 1 "gateway source restriction"
+    expect_count '^    port: 8444$' 1 "owner Service port"
+    expect_count '^    - port: 8444$' 1 "owner NetworkPolicy port"
+    expect_count '^ +targetPort: 8444$' 1 "owner target"
+    expect_count '^ +listen 8444 ssl default_server;$' 1 "private TLS listener"
+    expect_count '^ +proxy_pass http://127\.0\.0\.1:47991;$' 1 "owner upstream"
+    gateway="$(sed -nE 's/^  gateway-trusted\.conf: set_real_ip_from ([0-9.]+)\/32;.*/\1/p' "$rendered")"
+    [ -n "$gateway" ] && grep -Fxq "  - $gateway/32" "$rendered" &&
+      grep -Fxq "        cidr: $gateway/32" "$rendered" &&
+      grep -Fq "if (\$realip_remote_addr != $gateway) { return 403; }" "$rendered" ||
+      fail "owner Service, policy and original TCP peer must match the gateway"
+    # The sole owner proxy_pass must belong to the dedicated include.
+    awk '
+      /^  [^ ]/ { private = ($1 == "gateway-owner.conf:") }
+      private && /proxy_pass http:\/\/127\.0\.0\.1:47991;/ { found = 1 }
+      END { exit !found }
+    ' "$rendered" || fail "owner upstream outside private listener"
+  else
+    absent 'gateway-owner\.conf:|:47991|: 8444$|listen 8444|name: daylight-owner$' "owner not requested"
+  fi
   [ "$(count '^ +listen ')" -eq "$(count '^ +listen [0-9]+ ssl')" ] ||
     fail "plaintext listener"
   present '^ +proxy_read_timeout 35s;$' "read timeout above the 25 s poll"

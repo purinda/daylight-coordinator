@@ -13,8 +13,9 @@ One pod in the `daylight` namespace runs two containers.
 | --- | --- | --- |
 | `coordinator` | UDP `0.0.0.0:47990` | Rendezvous for [earlier builds of the app](../README.md#udp-rendezvous). Published by the `daylight-rendezvous` UDP load balancer. |
 | | TCP `127.0.0.1:47992` | Device directory and Apple sign-in. Loopback only. |
-| | TCP `127.0.0.1:47991` | Owner dashboard. Off unless the `daylight-admin` Secret exists. Never published. |
+| | TCP `127.0.0.1:47991` | Owner dashboard. Off unless the `daylight-admin` Secret exists. Loopback only. |
 | `tls-proxy` | TCP `8443` (TLS) | nginx. Published as port 443 by the `daylight-api` load balancer. Forwards `/v1/health`, `/v1/hosts`, `/v1/hosts/*` and `/v1/auth/*` to `127.0.0.1:47992`. Every other path returns 404. |
+| | TCP `8444` (TLS), optional | [MicroK8s LAN dashboard](#optional-lan-dashboard-on-microk8s). Accepts the trusted HTTPS gateway only. |
 
 The pod has no plaintext listener outside its loopback interface. The
 coordinator runs with these arguments.
@@ -335,8 +336,9 @@ The script checks the following:
 - the agreed coordinator arguments, with no `--accounts` or `--admin`
 - read-only roots, dropped capabilities, seccomp, non-root users, no
   service account token and no host namespaces or ports
-- two `LoadBalancer` Services with `externalTrafficPolicy: Local`
-- a proxy with only the loopback upstream, TLS on every listener, a read
+- two `LoadBalancer` Services with `externalTrafficPolicy: Local`, plus
+  a third restricted Service only if the renderer gets `--owner-host`
+- a proxy with only loopback upstreams, TLS on every listener, a read
   timeout above the 25-second poll and an access log without addresses,
   paths or headers
 - pinned images, with digests in `--release` mode
@@ -369,8 +371,9 @@ malformed UDP packets, so confirm rendezvous from two Daylight devices.
 ## Private owner dashboard
 
 The dashboard and `GET /api/stats` share the pod's loopback listener.
-Neither Kubernetes Service publishes TCP 47991. Keep this port out of
-ingress rules, HAProxy and the public DNS route.
+No Service publishes TCP 47991. Keep this port out of ingress rules,
+reverse proxies and public DNS. Use a local port forward by default or
+[configure a LAN gateway](#optional-lan-dashboard-on-microk8s).
 
 Check the coordinator startup log. If it reports `admin=disabled`, there
 is no listener or daily usage collection. Configure the optional
@@ -404,6 +407,62 @@ with access to the token and the listener can read the aggregates. People
 who can [read Secrets or create workloads](https://kubernetes.io/docs/concepts/configuration/secret/)
 in this namespace may also obtain the token. Rotate it if an operator's
 access ends or the token is exposed.
+
+### Optional LAN dashboard on MicroK8s
+
+For a dedicated internal HTTPS hostname, enable the owner Secret and add
+`--owner-host` to the [MicroK8s renderer](#microk8s-behind-an-https-gateway)
+command. Keep your existing registry and country options. Both addresses
+must be distinct RFC 1918 IPv4 addresses. Use a lowercase, fully qualified
+DNS name without a port or trailing dot. Use a name on a domain you control
+or a private name with a certificate your devices trust.
+
+```sh
+python3 deploy/kubernetes/microk8s.py --vip "$METALLB_IP" --gateway "$GATEWAY_IP" \
+  --image "$IMAGE" --owner-host "$OWNER_HOST"
+```
+
+This adds `daylight-owner` on the shared MetalLB address. It preserves the
+source address, disables allocation of data NodePorts and limits the
+load balancer and pod NetworkPolicy to the gateway's `/32` on TCP 8444.
+nginx also checks the original TCP peer independently of `X-Real-IP`.
+The API on 8443 still has no dashboard routes.
+
+Configure the gateway before enabling internal DNS.
+
+1. Enforce an allowlist of trusted LAN addresses on the incoming TCP peer
+   **before** applying any client IP headers. Reject traffic from the public
+   frontend, web proxies, guests and any router that rewrites WAN sources to
+   an allowed LAN address. Check TLS SNI and the single HTTP Host against
+   the private name. A DNS entry alone cannot enforce this boundary.
+2. Terminate browser TLS with a trusted certificate for the private name.
+   Forward to `$METALLB_IP:8444` over TLS. Use the directory's existing
+   origin name for backend SNI and certificate verification. Send the
+   private name as HTTP Host, without a port. Keep the owner credential
+   out of proxy configuration, logs and URLs. Disable caching.
+3. Preserve Authorization, the Basic challenge and Sec-Fetch-Site. Allow
+   an absent Origin or one `https://$OWNER_HOST` value. Reject empty,
+   duplicate and foreign Origin fields. nginx checks the name and origin
+   again and translates both to the loopback address for the Rust handler.
+   The gateway can see the password and must be trusted.
+4. Point the private name at the gateway only in internal DNS. No public
+   DNS record or port forward is needed. Open the URL directly or from
+   a bookmark. A link from another site may be refused.
+
+Check that an unauthenticated LAN browser gets a Basic challenge, then
+verify `owner` can load the page and `/api/stats`. The listener permits
+GET and HEAD only on those paths, `/dashboard.css`, `/dashboard.js` and
+`/daylight.png`, without query strings. Check that the public API still
+returns 404 for each, the private host refuses `/v1/health` and clients
+outside the allowed LAN cannot reach the dashboard even with the right
+Host. A direct LAN connection to the VIP on 8444 must also fail unless
+it comes from the gateway.
+
+To disable LAN access, remove the gateway route and private DNS record.
+Reapply the rendered manifests without `--owner-host` and delete the
+`daylight-owner` Service in the `daylight` namespace. Applying a manifest
+without a Service leaves the old object in place. Changes to the proxy
+configuration restart the pod and clear in-memory counters.
 
 ## Operations
 

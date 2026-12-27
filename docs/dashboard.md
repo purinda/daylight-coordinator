@@ -35,9 +35,17 @@ and all current registrations.
 
 ## View a Kubernetes deployment
 
-Use a [loopback-only port forward](kubernetes.md#private-owner-dashboard).
+The default is a [loopback-only port forward](kubernetes.md#private-owner-dashboard).
 Keep the terminal running while viewing the dashboard or querying the API.
-The dashboard uses one shared owner credential. Signing in to the Daylight
+
+If your operator enabled the [private MicroK8s gateway](kubernetes.md#optional-lan-dashboard-on-microk8s),
+connect to the trusted LAN and open the internal HTTPS address directly.
+Check the name and certificate before entering the password. Use that
+origin instead of `http://127.0.0.1:47991` in the API examples below.
+No local forward is needed with the gateway.
+
+Both routes use one shared owner credential. Anyone with that credential
+and network access can read the statistics. Signing in to the Daylight
 app with Apple grants no dashboard permissions.
 
 ## View an AWS instance over SSH

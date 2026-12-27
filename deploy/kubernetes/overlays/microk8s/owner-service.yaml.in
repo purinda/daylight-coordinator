@@ -1,0 +1,27 @@
+# Rendered only for the trusted gateway. Keep the public directory separate.
+apiVersion: v1
+kind: Service
+metadata:
+  name: daylight-owner
+  labels:
+    app.kubernetes.io/name: daylight-coordinator
+    app.kubernetes.io/part-of: daylight
+  annotations:
+    metallb.io/loadBalancerIPs: "@VIP@"
+    metallb.io/allow-shared-ip: daylight
+spec:
+  type: LoadBalancer
+  allocateLoadBalancerNodePorts: false
+  loadBalancerSourceRanges:
+    - "@GATEWAY@/32"
+  externalTrafficPolicy: Local
+  ipFamilyPolicy: SingleStack
+  ipFamilies:
+    - IPv4
+  selector:
+    app.kubernetes.io/name: daylight-coordinator
+  ports:
+    - name: owner-https
+      protocol: TCP
+      port: 8444
+      targetPort: 8444
